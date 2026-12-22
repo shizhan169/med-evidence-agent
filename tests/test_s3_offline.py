@@ -36,8 +36,10 @@ def test_reranker_constructed_with_max_length_512(monkeypatch):
             captured["model"] = model
             captured["max_length"] = max_length
 
-    import sentence_transformers
-    monkeypatch.setattr(sentence_transformers, "CrossEncoder", FakeCrossEncoder)
+    import sys
+    import types
+    fake_module = types.SimpleNamespace(CrossEncoder=FakeCrossEncoder)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
     monkeypatch.setattr(rag, "_reranker", None)
     rag._get_reranker()
     assert captured["max_length"] == 512

@@ -726,7 +726,7 @@ def executor_node(state: State):
                             "text": data.get("reading") or data.get("caption") or "",
                             "chunk_id": ev["evidence_id"]}])
                     st["evidence_ids"] = [ev["evidence_id"]]
-                    st["result"] = "读图完成"
+                    st["result"] = data.get("reading") or "读图完成"
                     st["status"] = "completed" if ev["text"] else "insufficient_evidence"
                 elif tool_name == "chart_locate":
                     if data.get("found"):
