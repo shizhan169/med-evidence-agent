@@ -91,6 +91,7 @@ def _initial_state(query, history, history_summary, retrieval_query,
         "allowed_tools": list(allowed_tools) if allowed_tools is not None else None,
         "forbidden_tools": list(forbidden_tools or []),
         "error_code": "", "retrieval_status": "", "degradations": [],
+        "evidence_pool": [],
     }
 
 
@@ -150,6 +151,8 @@ class State(TypedDict):
     error_code: str
     retrieval_status: str
     degradations: List[dict]
+    # S3.3 统一证据池：本地/PubMed/读图证据同一结构（app.s3_quality）
+    evidence_pool: List[dict]
 
 
 # PubMed 引用的格式：PubMed PMID:38395541（冒号后面可带空格，中文冒号也认）
@@ -238,7 +241,10 @@ def _classify_by_rules(query: str) -> dict | None:
     三个 flag 各自独立判断，可组合；task_type 由 requires_planning 决定。"""
     q = query or ""
     ql = q.lower()
-    requires_planning = any(m in q for m in PLANNING_MARKERS) or any(m in ql for m in PLANNING_MARKERS_EN)
+    # “比较了 8 种算法”是论文自身动作（开发 Q12），不是用户要求跨篇比较，
+    # 不触发规划；“比较五篇/对比两篇”仍触发。
+    planning_text = re.sub(r"比较[了过]", "", q)
+    requires_planning = any(m in planning_text for m in PLANNING_MARKERS) or any(m in ql for m in PLANNING_MARKERS_EN)
     requires_external = _asks_new_literature(q)
     requires_vision = bool(FIGURE_RE.search(q))
     if requires_planning or requires_external or requires_vision:
@@ -502,6 +508,32 @@ def _parse_plan(raw: str) -> tuple:
     return goal.strip(), queries[:5]
 
 
+def _parse_plan_tasks(raw: str) -> list:
+    """解析 Planner 子任务的依赖/工具/参数（S3.5，旧 _parse_plan 不变）。
+    返回 [{query, depends_on, tool, params}]，与 _parse_plan 同序同上限。"""
+    if not raw:
+        return []
+    try:
+        m = re.search(r"\{.*\}", raw, re.S)
+        data = json.loads(m.group(0)) if m else {}
+    except Exception:
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("subtasks"), list):
+        return []
+    out = []
+    for item in data["subtasks"]:
+        if isinstance(item, dict) and isinstance(item.get("query"), str) \
+                and item["query"].strip():
+            deps = item.get("depends_on") or []
+            out.append({
+                "query": item["query"].strip(),
+                "depends_on": [str(d) for d in deps] if isinstance(deps, list) else [],
+                "tool": item.get("tool") if isinstance(item.get("tool"), str) else "",
+                "params": item.get("params") if isinstance(item.get("params"), dict) else {},
+            })
+    return out[:5]
+
+
 def planner_node(state: State):
     """Planner 节点：把复杂问题拆解成结构化子任务，写进 State["subtasks"]。
     触发条件是“需要拆解”，不是“跨文献”——单篇内需要多步推理的复杂问题
@@ -510,10 +542,12 @@ def planner_node(state: State):
     （就是原问题本身），问答不断。"""
     query = state.get("query", "")
     goal, queries = "", []
+    plan_tasks = []
     try:
         with harness.node("planner"):
             raw = _call_llm(PLANNER_PROMPT.format(query=query))
         goal, queries = _parse_plan(raw)
+        plan_tasks = _parse_plan_tasks(raw)
     except Exception as e:
         print(f"[planner] 拆解失败（{e}），退回单个子任务")
         degradations = _degrade(state, "planner_failed", e)
@@ -526,9 +560,24 @@ def planner_node(state: State):
         goal, queries = query, [query]
     subtasks = [
         {"task_id": f"S{i + 1}", "query": q, "status": "pending",
-         "evidence_ids": [], "result": "", "retry_count": 0}
+         "evidence_ids": [], "result": "", "retry_count": 0,
+         "depends_on": (plan_tasks[i]["depends_on"] if i < len(plan_tasks) else []),
+         "tool": (plan_tasks[i]["tool"] if i < len(plan_tasks) else ""),
+         "params": (plan_tasks[i]["params"] if i < len(plan_tasks) else {})}
         for i, q in enumerate(queries)
     ]
+    # S3.5：依赖无环/工具参数/预算校验，不过则退回单子任务并记降级
+    from .s3_quality import validate_plan
+    plan_errors = validate_plan(
+        subtasks, known_tools={t["name"] for t in list_tools()})
+    if plan_errors:
+        degradations = _degrade(
+            {**state, "degradations": degradations},
+            "plan_invalid_fallback_single", "; ".join(plan_errors))
+        goal, subtasks = query, [
+            {"task_id": "S1", "query": query, "status": "pending",
+             "evidence_ids": [], "result": "", "retry_count": 0,
+             "depends_on": [], "tool": "", "params": {}}]
     print(f"[planner] {query} → {len(subtasks)} 个子任务")
     return {"plan": {"goal": goal, "total": len(subtasks)}, "subtasks": subtasks,
             "degradations": degradations}
@@ -604,6 +653,7 @@ def executor_node(state: State):
     chunks = list(state.get("chunks") or [])
     pubmed_results = list(state.get("pubmed_results") or [])
     degradations = list(state.get("degradations") or [])
+    evidence_pool = list(state.get("evidence_pool") or [])
     executor_error_code = ""
     executor_error = ""
     steps = 0
@@ -626,12 +676,20 @@ def executor_node(state: State):
                 params["query"] = st.get("query", "")
             result = _call_tool_for_state(state, tool_name, **params)
             steps += 1
+            from .s3_quality import make_tool_execution
             tool_calls.append({
                 "tool": tool_name, "params": params,
                 "result": result.get("data"), "success": result.get("success", False),
                 "error": result.get("error"),
                 "error_code": result.get("error_code"),
                 "blocked": bool(result.get("blocked")),
+                "execution": make_tool_execution(
+                    task_id=st.get("task_id", ""), tool=tool_name,
+                    request_summary=str(params.get("query") or st.get("query", "")),
+                    attempts=st.get("retry_count", 0) + 1,
+                    status="success" if result.get("success") else "failed",
+                    evidence_ids=st.get("evidence_ids") or [],
+                    error_type=result.get("error_code")),
             })
             if result.get("blocked"):
                 degradations = _degrade(
@@ -651,13 +709,25 @@ def executor_node(state: State):
                     chunks = _merge_chunks(chunks, new_chunks)
                     st["evidence_ids"] = [f"{c.get('source', '未知')} p.{c.get('page', '?')}" for c in new_chunks]
                     st["result"] = f"检索到 {len(new_chunks)} 个片段"
-                    st["status"] = "completed"
+                    st["status"] = "completed" if new_chunks else "insufficient_evidence"
                 elif tool_name == "pubmed_search":
                     new_results = data.get("results") or []
                     pubmed_results = _merge_pubmed_results(pubmed_results, new_results)
                     st["evidence_ids"] = [str(r.get("pmid", "")) for r in new_results]
                     st["result"] = f"检索到 {len(new_results)} 篇文献"
                     st["status"] = "completed"
+                elif tool_name == "chart_read":
+                    from .s3_quality import chart_evidence
+                    ev = chart_evidence(data, subtask_id=st.get("task_id", ""))
+                    evidence_pool.append(ev)
+                    if data.get("source"):
+                        chunks = _merge_chunks(chunks, [{
+                            "source": data.get("source"), "page": data.get("page"),
+                            "text": data.get("reading") or data.get("caption") or "",
+                            "chunk_id": ev["evidence_id"]}])
+                    st["evidence_ids"] = [ev["evidence_id"]]
+                    st["result"] = "读图完成"
+                    st["status"] = "completed" if ev["text"] else "insufficient_evidence"
                 elif tool_name == "chart_locate":
                     if data.get("found"):
                         st["evidence_ids"] = [str(data.get("source", ""))]
@@ -692,7 +762,8 @@ def executor_node(state: State):
         if st.get("status") == "running":
             st["status"] = "pending"
     out = {"subtasks": subtasks, "tool_calls": tool_calls, "chunks": chunks,
-           "pubmed_results": pubmed_results, "degradations": degradations}
+           "pubmed_results": pubmed_results, "degradations": degradations,
+           "evidence_pool": evidence_pool}
     if executor_error_code and not chunks and not pubmed_results:
         # 全部证据都因空库/依赖失败拿不到：系统故障，不是子任务证据不足拒答
         out.update({"error": executor_error, "error_code": executor_error_code,
@@ -801,8 +872,11 @@ def chart_read_node(state: State):
             chunk = {"source": source, "page": page, "text": text}
             figure = {"paper": source, "page": page, "figure_no": data.get("figure_no") or figure_no,
                       "image_path": "", "caption": caption}
+            from .s3_quality import chart_evidence
+            pool = list(state.get("evidence_pool") or [])
+            pool.append(chart_evidence(data))
             return {"chunks": [chunk], "tool_calls": tool_calls, "figure": figure,
-                    "degradations": degradations}
+                    "degradations": degradations, "evidence_pool": pool}
         reason = data.get("reason") or result.get("error") or "VLM 不可用"
         print(f"[chart_read] VLM 不可用（{reason}），退回 retriever")
         degradations = _degrade(
@@ -1280,6 +1354,18 @@ def verifier_node(state: State):
                 state, f"引用不在检索结果中：{bad}",
                 [{"subtask_id": "", "reason": "fabricated_citation"}])
 
+    # --- S3.4 数字/图号核查（开关开启时）：句中数字须在被引片段原文中 ---
+    from .s3_quality import s3_quality_enabled, verify_draft
+    if s3_quality_enabled() and not is_pubmed:
+        draft_failures = [f for f in verify_draft(draft, chunks)
+                          if f["kind"] in ("number_not_in_evidence",
+                                           "figure_mismatch")]
+        if draft_failures:
+            return _verification_failed(
+                state, f"S3 核查未通过：{draft_failures}",
+                [{"subtask_id": "", "reason": f["kind"], **f}
+                 for f in draft_failures])
+
     # --- 子任务证据核查（有子任务时才做；简单问答没子任务，引用对了就通过）---
     if not subtasks:
         return {"final": draft, "answer_status": "verified", "retry": False,
@@ -1569,7 +1655,7 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
         "allowed_tools": result.get("allowed_tools"),
         "forbidden_tools": result.get("forbidden_tools") or [],
     }
-    return {
+    response = {
         "answer": answer,
         "verified": verified,
         "answer_status": answer_status,
@@ -1582,6 +1668,26 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
         "error": result.get("error") or "",
         "error_code": result.get("error_code") or "",
     }
+    from .s3_quality import (evidence_pool_from_chunks,
+                             evidence_pool_from_pubmed, s3_quality_enabled)
+    if s3_quality_enabled():
+        # 对外只展示实际采用且通过核查的依据（S3.3）
+        cited_keys = {(str(c.get("source")), str(c.get("page")))
+                      for c in actual if c.get("source") != "PubMed"}
+        cited_pmids = {str(c.get("pmid")) for c in actual if c.get("pmid")}
+        evidence = [e for e in evidence_pool_from_chunks(chunks)
+                    if (str(e["source"]), str(e["page"])) in cited_keys]
+        evidence += [e for e in evidence_pool_from_pubmed(pubmed_results)
+                     if str(e["pmid"]) in cited_pmids]
+        evidence += [e for e in (result.get("evidence_pool") or [])
+                     if e.get("source_type") == "chart"]
+        response["evidence"] = evidence if answer_status in (
+            "verified", "partial") else []
+        trace["tool_executions"] = [
+            tc["execution"] for tc in tool_calls if tc.get("execution")]
+        trace["gaps"] = [f.get("subtask_id") for f in verify_failures
+                         if f.get("subtask_id")]
+    return response
 
 
 def _run_sequential(initial: dict) -> dict:
