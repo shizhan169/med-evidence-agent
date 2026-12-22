@@ -139,26 +139,99 @@ def test_extract_captions_fujita_p8_recovers_caption_bodies():
     assert len(cap4) > 200
 
 
-def test_real_papers_caption_counts_unchanged():
-    # 改动只变图注正文的长度，不变标签识别：26 篇仍是 147 条图注 + 28 条表注。
-    # 跑得慢（约 1 分钟，pypdf 要逐页解析），只在改图注提取后跑。
+# S1.1 文献清单口径（计划书第 7 页，2026-12-22 用实际 ingest 代码对
+# 30 篇 PDF 逐篇实测核对）：旧库 26 篇 147 图注 + 28 表注；新增 4 篇
+# （Verdi 2024 / Dimitrova 2021 / Bayer 2022 / Wolfers 2018）贡献
+# 26 图注 + 8 表注；全库 30 篇 173 图注 + 36 表注（标签数）。
+# 标签切分打包后是 284 个图表片段（长图注拆成多片，片段数 > 标签数），
+# 两个口径不能混。逐篇数字见 docs/s1-rerank-diagnostic.md。
+_NEW4_PAPERS = {
+    "2024-verdi-personalizing-progressive-changes-alzheimers.pdf",
+    "2021-dimitrova-phenotyping-preterm-brain.pdf",
+    "2022-bayer-site-variation-normative-models.pdf",
+    "2018-wolfers-heterogeneous-phenotype-schizophrenia-bipolar.pdf",
+}
+
+
+def _real_paper_counts(papers_dir):
+    """逐篇数图注/表注标签与切分后图表片段，带 /tmp 缓存。
+
+    pypdf 逐页解析 30 篇很慢（Bethlehem 一篇就约 1 分钟），所以按
+    “PDF 内容 sha256 + app/ingest.py 内容 sha256”缓存逐篇计数：
+    PDF 或提取代码一变，缓存自动失效、重新解析；缓存命中时用的
+    仍是同一份 PDF + 同一份代码算出的真实计数，不是跳过检查。
+    """
+    import hashlib
+    import json
+    import tempfile
     from pathlib import Path
 
-    from app.ingest import parse_pdf
+    from app.ingest import chunk_pages, parse_pdf
 
-    papers_dir = Path(__file__).resolve().parents[1] / "data" / "papers"
-    pdfs = sorted(papers_dir.glob("*.pdf"))
-    if not pdfs:
-        pytest.skip("data/papers 里没有 PDF，跳过真实文献检查")
-    fig = tab = 0
-    for pdf in pdfs:
-        for p in parse_pdf(pdf):
+    root = Path(__file__).resolve().parents[1]
+    ingest_sha = hashlib.sha256(
+        (root / "app" / "ingest.py").read_bytes()).hexdigest()
+    cache_path = Path(tempfile.gettempdir()) / "medevidence-caption-counts.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        cache = {}
+    counts, dirty = {}, False
+    for pdf in sorted(papers_dir.glob("*.pdf")):
+        key = hashlib.sha256(pdf.read_bytes()).hexdigest() + ":" + ingest_sha
+        if key in cache:
+            counts[pdf.name] = cache[key]
+            continue
+        pages = parse_pdf(pdf)
+        fig = tab = 0
+        for p in pages:
             for k, _, _, _ in _extract_captions(p["text"]):
                 if k == "Figure":
                     fig += 1
                 else:
                     tab += 1
-    assert (fig, tab) == (147, 28)
+        chunks = chunk_pages(pages)
+        counts[pdf.name] = cache[key] = {
+            "fig": fig, "tab": tab,
+            "caption_chunks": sum(1 for c in chunks
+                                  if c.get("type") == "caption"),
+            "total_chunks": len(chunks),
+        }
+        dirty = True
+    if dirty:
+        try:
+            cache_path.write_text(json.dumps(cache), encoding="utf-8")
+        except Exception:
+            pass  # 缓存写不进去只影响速度，不影响计数正确性
+    return counts
+
+
+def test_real_papers_caption_counts_30_papers():
+    from pathlib import Path
+
+    papers_dir = Path(__file__).resolve().parents[1] / "data" / "papers"
+    pdfs = sorted(papers_dir.glob("*.pdf"))
+    if len(pdfs) != 30:
+        pytest.skip(f"data/papers 里有 {len(pdfs)} 篇 PDF（不是 30 篇），"
+                    "跳过 30 篇口径真实文献检查")
+    counts = _real_paper_counts(papers_dir)
+    assert set(counts) == {p.name for p in pdfs}
+    assert _NEW4_PAPERS <= set(counts)
+
+    def total(names, field):
+        return sum(counts[n][field] for n in names)
+
+    old26 = [n for n in counts if n not in _NEW4_PAPERS]
+    assert len(old26) == 26
+    # 标签口径：旧库 / 新增 4 篇 / 全库分别核对，差错能定位到哪一组
+    assert (total(old26, "fig"), total(old26, "tab")) == (147, 28)
+    assert (total(_NEW4_PAPERS, "fig"),
+            total(_NEW4_PAPERS, "tab")) == (26, 8)
+    assert (total(counts, "fig"), total(counts, "tab")) == (173, 36)
+    # 片段口径：标签打包切分后的图表片段数（长图注拆多片）
+    assert total(counts, "caption_chunks") == 284
+    # 全库切分总片段数（索引预期 5085 的来源）
+    assert total(counts, "total_chunks") == 5085
 
 
 def test_pack_caption_appends_figure_token_to_context():
