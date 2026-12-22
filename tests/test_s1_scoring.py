@@ -179,3 +179,19 @@ def test_allowed_routes_node_names_from_coordinator_schema():
     r["trace"]["route"] = {"task_type": "simple", "requires_planning": False,
                            "requires_external_search": False, "requires_vision": True}
     assert scoring.score_record(q2, r)["route_correct"] is True
+
+
+def test_fact_content_tolerance_string_and_unicode_minus():
+    # 金标准 U+2212 负号 + 字符串容差；答案 ASCII 负号、容差内读数
+    fact = {"id": "F1", "text": "颞叶约 −0.65%/年", "units": "%/年",
+            "tolerance": "±0.15 (figure reading)", "evidence_groups": []}
+    assert scoring._fact_content_covered(fact, "颞叶约 -0.6%/年") is True
+    assert scoring._fact_content_covered(fact, "颞叶约 -0.3%/年") is False
+    assert scoring._fact_content_covered(fact, "颞叶约 0.65%/年") is False
+
+
+def test_fact_content_qualitative_units_and_exact_tolerance():
+    fact = {"id": "F1", "text": "共 33 项研究", "units": "qualitative",
+            "tolerance": "exact", "evidence_groups": []}
+    assert scoring._fact_content_covered(fact, "共 33 项") is True
+    assert scoring._fact_content_covered(fact, "共 34 项") is False

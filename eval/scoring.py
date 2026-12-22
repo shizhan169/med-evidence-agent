@@ -291,13 +291,27 @@ def _fact_evidence_covered(fact, actual_keys):
 
 
 def _numbers(text):
+    # 归一化负号：金标准常用 U+2212，答案常用 ASCII '-'，不归一化会把
+    # -0.65 与 0.65 判成不同数值（第二复核定向复核 note 4）。
+    normalized = (text or "").replace("−", "-").replace("－", "-")
     nums = []
-    for tok in _NUMBER_RE.findall(text or ""):
+    for tok in _NUMBER_RE.findall(normalized):
         try:
             nums.append(float(tok.replace(",", "")))
         except ValueError:
             continue
     return nums
+
+
+def _parse_tolerance(tolerance):
+    """容差可为数值、'exact' 或 '±0.15 (figure reading)' 类字符串。"""
+    if isinstance(tolerance, (int, float)):
+        return float(tolerance)
+    if isinstance(tolerance, str):
+        m = re.search(r"±\s*(\d+(?:\.\d+)?)", tolerance)
+        if m:
+            return float(m.group(1))
+    return 0.0
 
 
 def _fact_content_covered(fact, answer):
@@ -309,14 +323,16 @@ def _fact_content_covered(fact, answer):
     if not wanted:
         return None
     got = _numbers(answer)
-    tolerance = fact.get("tolerance")
-    tol = float(tolerance) if isinstance(tolerance, (int, float)) else 0.0
+    tol = _parse_tolerance(fact.get("tolerance"))
     for w in wanted:
         if not any(abs(g - w) <= max(tol, abs(w) * tol if tol < 1 else 0) for g in got):
             return False
     units = (fact.get("units") or "").strip()
-    if units and units not in (answer or ""):
-        return False
+    if units and units != "qualitative":
+        # 复合单位（人/岁、%/年）按分量出现判定，不要求整串字面出现
+        parts = [u for u in units.split("/") if u]
+        if not all(u in (answer or "") for u in parts):
+            return False
     return True
 
 
