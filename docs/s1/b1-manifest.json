@@ -1,0 +1,91 @@
+{
+  "stage": "S1",
+  "version": "B1",
+  "run_id": "20261222-s1-2251",
+  "base_sha": "c66cc6b0ce26b6996c1398c6488ddbf68ff2897a",
+  "branch": "v3-s1-baseline",
+  "commits_before_manifest": [
+    "5efaded39b9a0d91819efd908cde771581e3e125 S1: record B0 baseline manifest",
+    "5e4eae61dc7ec4aa27a5968faee11c909309acd0 S1: caption counts and rerank diagnostic framework",
+    "5ed03a4fca4beb468dec29ea47d7a85cf1543e39 S1: fault semantics, trace contract, metadata scoring, offline tool policy",
+    "172f3a355f080674587623ad9fa6a8b849871a28 S1: expand dev question bank to 50 with metadata"
+  ],
+  "scope": "Only evaluation, state classification, output contract, question bank, caption test and diagnostic framework; no retrieval model/prompt/chunking change for score.",
+  "changed_files": [
+    "app/agent.py",
+    "app/config.py",
+    "app/main.py",
+    "app/mcp_tools.py",
+    "app/rag.py",
+    "app/tools.py",
+    "app/vision.py",
+    "docs/s1-rerank-diagnostic.md",
+    "docs/s1/b0-manifest.json",
+    "eval/datasets/dev_v3.jsonl",
+    "eval/datasets/dev_v3_migration.json",
+    "eval/datasets/special_regression_v3.jsonl",
+    "eval/rerank_diagnostic.py",
+    "eval/run_eval.py",
+    "eval/run_eval_auto.py",
+    "eval/scoring.py",
+    "tests/test_captions.py",
+    "tests/test_chart_read_node.py",
+    "tests/test_dev_question_bank_v3.py",
+    "tests/test_eval_auto.py",
+    "tests/test_eval_dimensions.py",
+    "tests/test_harness.py",
+    "tests/test_phase3_coverage.py",
+    "tests/test_pubmed.py",
+    "tests/test_rag_chain.py",
+    "tests/test_rerank_diagnostic.py",
+    "tests/test_s1_faults.py",
+    "tests/test_s1_permissions.py",
+    "tests/test_s1_scoring.py",
+    "tests/test_streaming.py"
+  ],
+  "question_bank": {
+    "dev": 50,
+    "special_regression": 6,
+    "dev_sha256": "9c45416a703fdd77d4a5b2c6ff13b92fc97294c1664d85a60f473e2de2181e6c",
+    "migration_sha256": "ac126cfa6329f5cb85410c83de5a4442ec5f6c54b7c3cb0789a1ae2c25574b11"
+  },
+  "frozen_sealed": {
+    "count": 20,
+    "structure": {
+      "single": 11,
+      "cross": 3,
+      "chart": 2,
+      "refusal": 4
+    },
+    "chart": {
+      "caption_locator": 1,
+      "must_read_image": 1
+    },
+    "manifest_sha256": "1fcc4f5eac82903552c93513177c001d43286790bc59762154b36344029730f7",
+    "frozen_file_sha256": "72db319634cd56c0054fc07934984b736148b49929a06c4337271dceeda80661",
+    "location": "outside repo, controlled directory; contents not in repo/CI/index/prompts"
+  },
+  "tests": {
+    "b0": "442 passed, 1 failed (old caption assertion)",
+    "b1": "490 passed, 2 warnings",
+    "command": "~/.medtest-venv/bin/python -m pytest -q"
+  },
+  "store": {
+    "expected_chunks": 5085,
+    "actual_collections": [],
+    "actual_store_count": null,
+    "embedding_model_present": false,
+    "reranker_present": true
+  },
+  "real_calls": {
+    "llm": 0,
+    "qwen_vl": 0,
+    "pubmed": 0,
+    "cloud_cost": 0
+  },
+  "blocked": [
+    "46 non-chart dev B0/B1 formal comparison: no usable 5085 vector index, no bge-m3 embedding model, no authorized real LLM run",
+    "full vector+BM25 E01-E04: same index/embedding block",
+    "chart real VLM: quota 0 in S1 by instruction"
+  ]
+}
