@@ -1,0 +1,907 @@
+{
+  "schema": "dev_v3_migration/v1",
+  "plan_basis": "MedEvidence_Agent_v3_Muse.pdf 第5页：开发50=单篇28+跨篇8+图表可答4+不依赖图片应拒答10；旧40保留34、新增16、移出6进专项回归；图表保留题2道图注可答+2道必须读图；25篇开发论文每篇至少一项可回答事实。",
+  "counts": {
+    "dev_total": 50,
+    "special_total": 6,
+    "dev_by_type": {
+      "single": 28,
+      "cross": 8,
+      "chart": 4,
+      "refusal": 10
+    },
+    "retained_from_old_40": 34,
+    "new_questions": 16,
+    "moved_to_special": 6,
+    "new_by_type": {
+      "single": 7,
+      "cross": 6,
+      "refusal": 3
+    }
+  },
+  "old_40_disposition": [
+    {
+      "legacy_id": "Q01",
+      "disposition": "retained",
+      "new_id": "Q01",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2022-bethlehem-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q02",
+      "disposition": "retained",
+      "new_id": "Q02",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2022-bethlehem-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q03",
+      "disposition": "retained",
+      "new_id": "Q03",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2022-bethlehem-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q04",
+      "disposition": "retained",
+      "new_id": "Q04",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-dibiase-mapping-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q05",
+      "disposition": "retained",
+      "new_id": "Q05",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-dibiase-mapping-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q06",
+      "disposition": "retained",
+      "new_id": "Q06",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-dibiase-mapping-brain-charts.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q07",
+      "disposition": "retained",
+      "new_id": "Q07",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q08",
+      "disposition": "retained",
+      "new_id": "Q08",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q09",
+      "disposition": "retained",
+      "new_id": "Q09",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q10",
+      "disposition": "retained",
+      "new_id": "Q10",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q11",
+      "disposition": "retained",
+      "new_id": "Q11",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2024-ge-centilebrain.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q12",
+      "disposition": "retained",
+      "new_id": "Q12",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2024-ge-centilebrain.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q13",
+      "disposition": "retained",
+      "new_id": "Q13",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2024-ge-centilebrain.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q14",
+      "disposition": "retained",
+      "new_id": "Q14",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2026-seidel-baseline-cortical-thickness.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q15",
+      "disposition": "retained",
+      "new_id": "Q15",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2026-seidel-baseline-cortical-thickness.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q16",
+      "disposition": "retained",
+      "new_id": "Q16",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2008-shaw-neurodevelopmental-trajectories-cerebral-cortex.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q17",
+      "disposition": "retained",
+      "new_id": "Q17",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2022-rutherford-brain-growth-aging-precision.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q18",
+      "disposition": "retained",
+      "new_id": "Q18",
+      "primary_type": "cross",
+      "answerable": true,
+      "source_papers": [
+        "2018-fortin-harmonization-cortical-thickness.pdf",
+        "2020-pomponio-harmonization-mri-datasets.pdf"
+      ],
+      "note": "次来源 Pomponio 2020 已显式写入 required_facts/source_papers（旧格式只列主来源）。"
+    },
+    {
+      "legacy_id": "Q19",
+      "disposition": "retained",
+      "new_id": "Q19",
+      "primary_type": "cross",
+      "answerable": true,
+      "source_papers": [
+        "2022-kia-closing-lifecycle-normative-modeling.pdf",
+        "2026-ho-unified-multi-cohort-harmonisation.pdf"
+      ],
+      "note": "次来源 Ho 2026 已显式写入 required_facts/source_papers（旧格式只列主来源）。"
+    },
+    {
+      "legacy_id": "Q20",
+      "disposition": "retained",
+      "new_id": "Q20",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "与 Q07/MT01 同组标记 fujita_sample_visits；题面自带上文、只问总访视，与 Q07 部分重复，保留但去重敏感性分析应同组处理。"
+    },
+    {
+      "legacy_id": "Q21",
+      "disposition": "retained",
+      "new_id": "Q21",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2022-brouwer-genetic-variants-longitudinal-brain-structure.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q22",
+      "disposition": "retained",
+      "new_id": "Q22",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2023-segal-regional-circuit-network-heterogeneity.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "Q23",
+      "disposition": "retained",
+      "new_id": "Q23",
+      "primary_type": "single",
+      "answerable": true,
+      "source_papers": [
+        "2026-bayer-charting-velocity-brain-growth.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "R01",
+      "disposition": "retained_modified",
+      "new_id": "R01",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "改题：原仑卡奈单抗在留出论文有关键词命中，无法在不读留出内容时确认全库无疗效答案；改全库零命中的阿杜卡单抗，拒答类型不变。"
+    },
+    {
+      "legacy_id": "R02",
+      "disposition": "retained_modified",
+      "new_id": "R02",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "改题：原多奈单抗同 R01；改全库零命中的索拉珠单抗。"
+    },
+    {
+      "legacy_id": "R03",
+      "disposition": "retained_modified",
+      "new_id": "R03",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "改题：原 APOE ε4 拒答已失效（Brouwer 2022、Hedman 2012 均涉及 APOE 与脑体积变化，留出论文亦多处命中）；改全库零命中的 PSEN1。"
+    },
+    {
+      "legacy_id": "R04",
+      "disposition": "retained_modified",
+      "new_id": "R04",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "改题：原 AD 海马年萎缩率拒答在 30 篇库（含 AD 纵向方向留出论文）下无法确认无可答数值；改全库零命中的克雅氏病。"
+    },
+    {
+      "legacy_id": "R05",
+      "disposition": "retained",
+      "new_id": "R05",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "保留；本地评测关闭外部搜索，天气题应拒答（旧路由曾期望 external，v3 本地口径改为 retriever+拒答）。"
+    },
+    {
+      "legacy_id": "R06",
+      "disposition": "retained",
+      "new_id": "R06",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "保留题面，更新拒答理由：Huntington 仅见于 Hedman 2012 参考文献题名，无纹状体萎缩率。"
+    },
+    {
+      "legacy_id": "R07",
+      "disposition": "retained",
+      "new_id": "R07",
+      "primary_type": "refusal",
+      "answerable": false,
+      "source_papers": [],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F01",
+      "disposition": "moved_to_special_regression",
+      "new_id": "F01",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F02",
+      "disposition": "retained_modified",
+      "new_id": "F02",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "改题（等量）：原题图注可答；为满足保留图表题 2 道必须读图，改为读图 4B 80 岁各脑叶曲线排序与近似值，图注无此数值。"
+    },
+    {
+      "legacy_id": "F03",
+      "disposition": "retained",
+      "new_id": "F03",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2012-hedman-human-brain-changes-review-56-longitudinal-mri.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F04",
+      "disposition": "moved_to_special_regression",
+      "new_id": "F04",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2012-hedman-human-brain-changes-review-56-longitudinal-mri.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F05",
+      "disposition": "retained",
+      "new_id": "F05",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2017-coupe-unified-analysis-brain-maturation-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F06",
+      "disposition": "retained_modified",
+      "new_id": "F06",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2023-dibiase-mapping-brain-charts.pdf"
+      ],
+      "note": "改题（等量）：原题图注可答且原预期答案对虚线含义的概括与图注/面板标注不完全一致；改为读图 2B GMV 80 岁蓝/红线近似值，图注无此数值。"
+    },
+    {
+      "legacy_id": "F07",
+      "disposition": "moved_to_special_regression",
+      "new_id": "F07",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2008-shaw-neurodevelopmental-trajectories-cerebral-cortex.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "F08",
+      "disposition": "moved_to_special_regression",
+      "new_id": "F08",
+      "primary_type": "chart",
+      "answerable": true,
+      "source_papers": [
+        "2021-romero-unified-analysis-cerebellum-maturation-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "FR01",
+      "disposition": "moved_to_special_regression",
+      "new_id": "FR01",
+      "primary_type": "chart",
+      "answerable": false,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    },
+    {
+      "legacy_id": "FR02",
+      "disposition": "moved_to_special_regression",
+      "new_id": "FR02",
+      "primary_type": "chart",
+      "answerable": false,
+      "source_papers": [
+        "2023-fujita-brain-volume-aging.pdf"
+      ],
+      "note": "题面与预期事实经 PDF 原文逐题核对后保留；证据改为结构化 required_facts。"
+    }
+  ],
+  "new_16": [
+    {
+      "id": "Q24",
+      "primary_type": "single",
+      "source_papers": [
+        "2025-kafadar-conditional-longitudinal-brain-growth.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q25",
+      "primary_type": "single",
+      "source_papers": [
+        "2025-rehak-buckova-normative-models-longitudinal-changes.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "approx_number"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q26",
+      "primary_type": "single",
+      "source_papers": [
+        "2025-fraza-neurodegenerative-progression-parkinsons.pdf"
+      ],
+      "tags": [
+        "uncovered_paper"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q27",
+      "primary_type": "single",
+      "source_papers": [
+        "2024-gaiser-cortical-thickness-trajectories-children.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "cross_page_evidence"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q28",
+      "primary_type": "single",
+      "source_papers": [
+        "2022-poos-longitudinal-brain-atrophy-ftd.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q29",
+      "primary_type": "single",
+      "source_papers": [
+        "2025-cirstian-white-matter-development-autism.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "approx_number"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q30",
+      "primary_type": "single",
+      "source_papers": [
+        "2016-marquand-heterogeneity-normative-models.pdf"
+      ],
+      "tags": [
+        "uncovered_paper",
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q31",
+      "primary_type": "cross",
+      "source_papers": [
+        "2022-rutherford-brain-growth-aging-precision.pdf",
+        "2022-rutherford-normative-modeling-framework-psychiatry.pdf"
+      ],
+      "tags": [
+        "same_author_name",
+        "uncovered_paper_secondary"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q32",
+      "primary_type": "cross",
+      "source_papers": [
+        "2025-rehak-buckova-normative-models-longitudinal-changes.pdf",
+        "2025-fraza-neurodegenerative-progression-parkinsons.pdf"
+      ],
+      "tags": [
+        "approx_number",
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q33",
+      "primary_type": "cross",
+      "source_papers": [
+        "2025-kafadar-conditional-longitudinal-brain-growth.pdf",
+        "2026-seidel-baseline-cortical-thickness.pdf"
+      ],
+      "tags": [
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q34",
+      "primary_type": "cross",
+      "source_papers": [
+        "2024-ge-centilebrain.pdf",
+        "2024-gaiser-cortical-thickness-trajectories-children.pdf"
+      ],
+      "tags": [
+        "approx_number",
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q35",
+      "primary_type": "cross",
+      "source_papers": [
+        "2016-marquand-heterogeneity-normative-models.pdf",
+        "2023-segal-regional-circuit-network-heterogeneity.pdf"
+      ],
+      "tags": [
+        "multi_condition"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "Q36",
+      "primary_type": "cross",
+      "source_papers": [
+        "2017-coupe-unified-analysis-brain-maturation-aging.pdf",
+        "2021-romero-unified-analysis-cerebellum-maturation-aging.pdf"
+      ],
+      "tags": [
+        "approx_number"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "R08",
+      "primary_type": "refusal",
+      "source_papers": [],
+      "tags": [
+        "refusal_drug"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "R09",
+      "primary_type": "refusal",
+      "source_papers": [],
+      "tags": [
+        "refusal_drug"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    },
+    {
+      "id": "R10",
+      "primary_type": "refusal",
+      "source_papers": [],
+      "tags": [
+        "refusal_missing_information"
+      ],
+      "basis": "基于开发集 PDF 原文逐题核对（quote+PDF页码见 dev_v3.jsonl）；拒答题经 30 篇全库关键词核查。"
+    }
+  ],
+  "coverage_25_dev_papers": {
+    "2022-bethlehem-brain-charts.pdf": {
+      "primary_question_ids": [
+        "Q01",
+        "Q02",
+        "Q03"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2023-dibiase-mapping-brain-charts.pdf": {
+      "primary_question_ids": [
+        "Q04",
+        "Q05",
+        "Q06",
+        "F06"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2023-fujita-brain-volume-aging.pdf": {
+      "primary_question_ids": [
+        "Q07",
+        "Q08",
+        "Q09",
+        "Q10",
+        "Q20",
+        "F02"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2024-ge-centilebrain.pdf": {
+      "primary_question_ids": [
+        "Q11",
+        "Q12",
+        "Q13",
+        "Q34"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2026-seidel-baseline-cortical-thickness.pdf": {
+      "primary_question_ids": [
+        "Q14",
+        "Q15"
+      ],
+      "secondary_question_ids": [
+        "Q33"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2026-bayer-charting-velocity-brain-growth.pdf": {
+      "primary_question_ids": [
+        "Q23"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2025-kafadar-conditional-longitudinal-brain-growth.pdf": {
+      "primary_question_ids": [
+        "Q24",
+        "Q33"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2025-rehak-buckova-normative-models-longitudinal-changes.pdf": {
+      "primary_question_ids": [
+        "Q25",
+        "Q32"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2025-fraza-neurodegenerative-progression-parkinsons.pdf": {
+      "primary_question_ids": [
+        "Q26"
+      ],
+      "secondary_question_ids": [
+        "Q32"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2024-gaiser-cortical-thickness-trajectories-children.pdf": {
+      "primary_question_ids": [
+        "Q27"
+      ],
+      "secondary_question_ids": [
+        "Q34"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2022-poos-longitudinal-brain-atrophy-ftd.pdf": {
+      "primary_question_ids": [
+        "Q28"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2022-brouwer-genetic-variants-longitudinal-brain-structure.pdf": {
+      "primary_question_ids": [
+        "Q21"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2026-ho-unified-multi-cohort-harmonisation.pdf": {
+      "primary_question_ids": [],
+      "secondary_question_ids": [
+        "Q19"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2025-cirstian-white-matter-development-autism.pdf": {
+      "primary_question_ids": [
+        "Q29"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2016-marquand-heterogeneity-normative-models.pdf": {
+      "primary_question_ids": [
+        "Q30",
+        "Q35"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2022-rutherford-brain-growth-aging-precision.pdf": {
+      "primary_question_ids": [
+        "Q17",
+        "Q31"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2022-rutherford-normative-modeling-framework-psychiatry.pdf": {
+      "primary_question_ids": [],
+      "secondary_question_ids": [
+        "Q31"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2020-pomponio-harmonization-mri-datasets.pdf": {
+      "primary_question_ids": [],
+      "secondary_question_ids": [
+        "Q18"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2018-fortin-harmonization-cortical-thickness.pdf": {
+      "primary_question_ids": [
+        "Q18"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2023-segal-regional-circuit-network-heterogeneity.pdf": {
+      "primary_question_ids": [
+        "Q22"
+      ],
+      "secondary_question_ids": [
+        "Q35"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2022-kia-closing-lifecycle-normative-modeling.pdf": {
+      "primary_question_ids": [
+        "Q19"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2017-coupe-unified-analysis-brain-maturation-aging.pdf": {
+      "primary_question_ids": [
+        "Q36",
+        "F05"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2021-romero-unified-analysis-cerebellum-maturation-aging.pdf": {
+      "primary_question_ids": [],
+      "secondary_question_ids": [
+        "Q36"
+      ],
+      "answerable_fact_coverage": true
+    },
+    "2012-hedman-human-brain-changes-review-56-longitudinal-mri.pdf": {
+      "primary_question_ids": [
+        "F03"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    },
+    "2008-shaw-neurodevelopmental-trajectories-cerebral-cortex.pdf": {
+      "primary_question_ids": [
+        "Q16"
+      ],
+      "secondary_question_ids": [],
+      "answerable_fact_coverage": true
+    }
+  },
+  "similarity_groups": {
+    "fujita_sample_visits": [
+      "MT01 (special, not in 50)",
+      "Q07",
+      "Q20"
+    ],
+    "rutherford_2022_same_author": [
+      "Q17",
+      "Q31"
+    ],
+    "approx_58000_reference": [
+      "Q32"
+    ],
+    "approx_2500_2900_lifespan": [
+      "Q36"
+    ]
+  },
+  "chart_classification": {
+    "caption_answerable": [
+      "F03",
+      "F05"
+    ],
+    "must_read_figure": [
+      "F02",
+      "F06"
+    ],
+    "special_caption_answerable": [
+      "F01",
+      "F04",
+      "F07",
+      "F08"
+    ],
+    "special_figure_refusal": [
+      "FR01",
+      "FR02"
+    ],
+    "note": "F02/F06 原为图注可答，按计划等量改题为必须读图（数值只在曲线上、图注未印），读图值带 ±0.15%/年容差；F03/F05 图注可答原样保留。"
+  },
+  "mt01": {
+    "disposition": "not_in_dev_50; recorded here only",
+    "note": "MT01 为 eval/run_eval.py MULTITURN_SEQUENCES 两轮多轮追问（Fujita 纳入/随访/总访视），不在旧40内；按计划多轮单测、不凑入50。专项回归文件只含移出的6题，MT01 不重复写入。与 Q07/Q20 同组 fujita_sample_visits。"
+  },
+  "refusal_recheck": {
+    "method": "开发25篇全文提取逐篇上下文核对；留出5篇仅做关键词命中计数以确认全库无依据，未读取其内容出开发题、未引用其事实。",
+    "invalidated_old_refusals": [
+      "R03 APOE（开发集已有 APOE 证据）",
+      "R04 AD海马年萎缩率（30篇库含AD纵向方向，无法确认无数值）",
+      "R01/R02 原药名在留出论文有命中、无法确认"
+    ],
+    "zero_hit_terms_30_papers": [
+      "aducanumab",
+      "solanezumab",
+      "PSEN1",
+      "Creutzfeldt",
+      "deep brain stimulation",
+      "ketamine",
+      "semaglutide",
+      "GLP-1"
+    ],
+    "pubmed": "全部拒答题 forbidden_tools 含 pubmed_search，allowed_routes 不含 pubmed（本地评测统一关闭在线 PubMed）。"
+  },
+  "evidence_method": "PyMuPDF 提取开发25篇PDF文本定位原句与PDF页码；图表题另渲染图页核对图号/面板/曲线。quote 为原文短句/片段，自动测试做归一化子串校验（忽略大小写、标点、空白与连字）。",
+  "heldout_boundary": "未读取旧冻结题，未用5篇留出论文内容出开发题；开发题证据 source 全部属于 dev.txt 的25篇，自动测试断言之。",
+  "history": "旧题不删除（移出6题在 special_regression_v3.jsonl）、历史成绩不改写；本文件只记录迁移关系。"
+}
