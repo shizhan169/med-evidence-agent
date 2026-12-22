@@ -314,25 +314,80 @@ def _parse_tolerance(tolerance):
     return 0.0
 
 
+# 单位同义词（S3.4 评分器侧）：B1 Q01/Q07 假阴性——答案写“123,984例”
+# “653名”，金标准单位是“次/人”，字面匹配判错。同义词组与线上核查共用
+# app.s3_quality.UNIT_SYNONYMS 口径；此处内联避免 eval 依赖 app 包路径。
+_UNIT_SYNONYMS = {
+    "次": {"次", "例"}, "例": {"例", "次"},
+    "人": {"人", "名", "位"}, "名": {"名", "人", "位"},
+    "岁": {"岁", "年"}, "年": {"年"},
+    "%": {"%", "％", "百分之"}, "天": {"天", "日"},
+    "小时": {"小时", "h"},
+}
+
+# 定性事实的评价/方向词：事实与答案须同词（不相关≠相关，单独成词）
+_QUALITATIVE_TERMS = (
+    "不相关", "相关", "很小", "显著", "低估", "高估", "增加", "减少",
+    "上升", "下降", "扩大", "缩小", "最早", "最晚", "峰值", "加速",
+    "减速", "高于", "低于", "优于", "劣于", "无效", "有效",
+)
+_QUALITATIVE_STOP_BIGRAMS = {
+    "的是", "了的", "在的", "和的", "与的", "对的", "为的", "是的",
+    "一个", "一种", "这个", "那个", "进行", "通过", "以及", "或者",
+}
+
+
+def _qualitative_covered(text, answer):
+    """定性事实确定性判定（S3.4）：评价/方向词同词 + 主体二元组重合。
+    判不了返回 None（needs_review），不冒充通过；明确反向返回 False。
+    B1 Q04-F1/Q06-F5 曾因无数值一律 needs_review（人工裁定实质全对）。"""
+    ans = answer or ""
+    fact_terms = [t for t in _QUALITATIVE_TERMS if t in text]
+    # “不相关”包含“相关”：事实是不相关时，答案只有相关（无不）算反向
+    if "不相关" in text and "不相关" not in ans and "相关" in ans:
+        return False
+    if "相关" in text and "不相关" not in text and "不相关" in ans \
+            and ans.count("相关") == ans.count("不相关"):
+        return False
+    bigrams = set()
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        for i in range(len(seg) - 1):
+            bg = seg[i:i + 2]
+            if bg not in _QUALITATIVE_STOP_BIGRAMS:
+                bigrams.add(bg)
+    hit_bigrams = {b for b in bigrams if b in ans}
+    if fact_terms:
+        term_hit = any(t in ans for t in fact_terms)
+        if term_hit and len(hit_bigrams) >= 2:
+            return True
+        if not term_hit and len(hit_bigrams) >= max(2, len(bigrams) // 2):
+            return None  # 主体对但评价词缺失，人工看
+        return None
+    # 无评价/方向词的定性事实判不了（主体重合不等于结论一致），needs_review
+    return None
+
+
 def _fact_content_covered(fact, answer):
     """确定性内容判定：事实文本里的数值（排除年份样数值）须在答案中
-    容差内出现，units 若给出须出现。没有可判定数值时返回 None
-    （needs_review），不冒充通过。"""
+    容差内出现，units 若给出须出现（同义词口径）。定性事实走
+    _qualitative_covered；判不了返回 None（needs_review）。"""
     text = fact.get("text") or ""
+    units = (fact.get("units") or "").strip()
     wanted = [n for n in _numbers(text) if not (1900 <= n <= 2099 and float(n).is_integer())]
     if not wanted:
-        return None
+        return _qualitative_covered(text, answer)
     got = _numbers(answer)
     tol = _parse_tolerance(fact.get("tolerance"))
     for w in wanted:
         if not any(abs(g - w) <= max(tol, abs(w) * tol if tol < 1 else 0) for g in got):
             return False
-    units = (fact.get("units") or "").strip()
     if units and units != "qualitative":
-        # 复合单位（人/岁、%/年）按分量出现判定，不要求整串字面出现
+        # 复合单位（人/岁、%/年）按分量出现判定，同义词算出现
         parts = [u for u in units.split("/") if u]
-        if not all(u in (answer or "") for u in parts):
-            return False
+        for part in parts:
+            options = _UNIT_SYNONYMS.get(part, {part})
+            if not any(o in (answer or "") for o in options):
+                return False
     return True
 
 
