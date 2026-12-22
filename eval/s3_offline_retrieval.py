@@ -164,6 +164,13 @@ def variants_for(q, ctx):
             adj.append(nxt)
             seen.add(nxt["id"])
     out["rrf10_plus_adjacent"] = assemble(base + adj)
+    adj10, seen10 = [], {c["id"] for c in base}
+    for c in base[:10]:
+        nxt = ctx["next_chunk"].get(c["id"])
+        if nxt and nxt["id"] not in seen10:
+            adj10.append(nxt)
+            seen10.add(nxt["id"])
+    out["rrf10_plus_adjacent10"] = assemble(base + adj10)
     pool_cap = rrf_order([vec15, bm15], 15,
                          downweight=lambda c: 0.5 if c.get("type") == "caption" else 1.0)
     out["rrf10_caption_downweight"] = assemble(pool_cap[:10])

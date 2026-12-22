@@ -77,7 +77,9 @@ RRF_POOL_PER_SIDE = 15
 # 超了按相关性顺序截断，排在前面的优先保留。
 MAX_CONTEXT_CHARS = 12000
 # S3 默认检索模式（离线对照后定，见 S3 报告；MEDEV_S3_RETRIEVAL 可覆盖回退）
-S3_DEFAULT_RETRIEVAL_MODE = "prod"
+# 离线对照：rrf10+邻接(前10) 44/71 事实、19/36 整题、救6伤0（vs rrf10 38/71、16/36）；
+# prod 重排keep5 为 35/71、15/36。生成质量未测，MEDEV_S3_RETRIEVAL=prod 回退。
+S3_DEFAULT_RETRIEVAL_MODE = "adjacent"
 
 # 检索层输入校验（3.4）：与 app/harness.py 的 _PARAM_LIMITS 对齐——
 # local_search 的 query 限 2000 字符、top_k 限 1~50。retriever_node
@@ -866,10 +868,10 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     # quota=pool30+按篇配额2；adjacent=rrf10+邻接片段。默认见 s3_quality 与报告。
     from .s3_quality import s3_retrieval_mode
     mode = s3_retrieval_mode() or S3_DEFAULT_RETRIEVAL_MODE
-    use_rerank = mode in ("prod", "rerank10") and _get_reranker() is not None
-    pool_per_side = 30 if mode in ("pool30", "quota") else RRF_POOL_PER_SIDE
+    use_rerank = mode in ("prod", "rerank10", "rerank30") and _get_reranker() is not None
+    pool_per_side = 30 if mode in ("pool30", "quota", "rerank30") else RRF_POOL_PER_SIDE
 
-    if len(named) >= 2 and mode in ("prod", "rrf10", "rerank10", "adjacent"):
+    if len(named) >= 2 and mode in ("prod", "rrf10", "rerank10"):  # adjacent 用全局池，与离线对照口径一致
         try:
             fused = _retrieve_per_paper(collection, vector_query, tokens, named, top_k)
         except RetrievalError:
@@ -894,7 +896,9 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
         if len(failures) == 2:
             raise RetrievalDependencyError(
                 "向量与关键词检索均失败：" + "；".join(str(e) for e in failures))
-        if mode == "quota" and len(named) >= 2:
+        if mode == "rerank30":
+            fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=30)
+        elif mode == "quota" and len(named) >= 2:
             pool = _rrf_fuse([vector_chunks, keyword_chunks], top_k=30)
             fused = _per_paper_quota(pool, named, top_k)
         elif mode in ("pool30", "quota"):
@@ -903,14 +907,14 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
             fuse_k = RERANK_POOL_PER_SIDE if use_rerank else top_k
             fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=fuse_k)
     if use_rerank:
-        keep = top_k if mode == "rerank10" else RERANK_TOP_K
+        keep = top_k if mode in ("rerank10", "rerank30") else RERANK_TOP_K
         # 多篇按篇池已是 top_k 量级，重排 keep 不得小于池子本身
         if len(named) >= 2:
             keep = max(keep, min(top_k, len(fused)))
         chunks = _drop_ids(_assemble_context(_rerank(query, fused, top_k=keep)))
     elif mode == "adjacent":
         chunks = _drop_ids(_assemble_context(
-            fused + _adjacent_chunks(collection, fused)))
+            fused + _adjacent_chunks(collection, fused, head=10)))
     else:
         chunks = _drop_ids(_assemble_context(fused))
     status = "degraded" if degradations else ("ok" if chunks else "zero_hit")
