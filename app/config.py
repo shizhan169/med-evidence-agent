@@ -17,6 +17,31 @@ PAPERS_DIR = os.getenv("PAPERS_DIR", "./data/papers")
 # 删掉它就是清空所有会话，问答本身不受影响（.gitignore 已排除，不进仓库）
 CHECKPOINTS_DB = os.getenv("CHECKPOINTS_DB", "./data/checkpoints.db")
 
+# S1 离线安全开关：只拦外部工具出网（PubMed MCP 子进程 / VLM HTTP），
+# 不改变普通产品默认（默认关）；评测入口会显式传 offline=True。
+# MEDEV_OFFLINE_TOOLS=true 时，即使普通入口也禁止这两类出网工具。
+def _env_bool(name, default=False):
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+OFFLINE_TOOLS = _env_bool("MEDEV_OFFLINE_TOOLS", False)
+
+
+def offline_tools_enabled():
+    """动态读环境变量，便于部署/测试切换；未设置时用 import 时的默认值。"""
+    return _env_bool("MEDEV_OFFLINE_TOOLS", OFFLINE_TOOLS)
+
+
+# 索引就绪检查：期望 chunk 数未配置时只要求非空；配置后 count 不一致即 not ready。
+try:
+    EXPECTED_CHUNK_COUNT = int(os.getenv("EXPECTED_CHUNK_COUNT", "") or 0) or None
+except ValueError:
+    EXPECTED_CHUNK_COUNT = None
+INDEX_VERSION = os.getenv("INDEX_VERSION", "")
+
 # 至少要有一个 key 才能跑问答，检索可以先不用 key
 def get_api_key():
     return QWEN_API_KEY or DEEPSEEK_API_KEY

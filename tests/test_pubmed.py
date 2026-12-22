@@ -166,7 +166,9 @@ def test_trigger_no_local_evidence(monkeypatch):
     assert "38395541" in result["answer"]
     assert result["citations"][0]["source"] == "PubMed"
     assert result["citations"][0]["pmid"] == "38395541"
-    assert len(result["citations"]) == 2
+    # S1.3：citations=正文实际引用（1 篇），候选 2 篇在 candidate_citations
+    assert len(result["citations"]) == 1
+    assert len(result["candidate_citations"]) == 2
 
 
 def test_trigger_new_literature_even_with_local_chunks(monkeypatch):
@@ -435,7 +437,9 @@ def test_pubmed_node_fetches_candidates_and_ranks(monkeypatch):
     assert search_calls[0]["top_k"] == 30
     assert search_calls[0]["sort"] == "relevance"
     assert result["verified"] is True
-    assert len(result["citations"]) == 2
+    # S1.3：正文只引 1 篇，候选池 2 篇不冒充引用
+    assert len(result["citations"]) == 1
+    assert len(result["candidate_citations"]) == 2
 
 
 def test_english_query_skips_translation(monkeypatch):

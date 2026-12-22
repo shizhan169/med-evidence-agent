@@ -82,11 +82,34 @@ class AskResponse(BaseModel):
     answer: str
     verified: bool  # 兼容字段：只有 answer_status == "verified" 时为 True
     answer_status: str = "refused"  # 最终状态：verified / partial / refused / error
+    # citations 兼容字段 = 正文实际引用（actual_citations），候选单独给
     citations: list = []
+    actual_citations: list = []
+    candidate_citations: list = []
+    candidate_chunks: list = []
+    trace: dict = {}
+    error_code: str = ""
 
 @app.get("/health")
 def health():
+    """存活探针：只看进程活着，不查依赖/索引。"""
     return {"status": "ok"}
+
+
+def _readiness_status() -> dict:
+    from .rag import get_store_status
+
+    return get_store_status()
+
+
+@app.get("/ready")
+def ready():
+    """就绪探针：离线检查已配置依赖与索引计数/版本，不做真实外部调用。
+    不可用返回 503 + 明确 error_code；与 /health 存活语义分离。"""
+    status = _readiness_status()
+    if status.get("status") != "ok":
+        return JSONResponse(status_code=503, content=status)
+    return status
 
 @app.get("/sessions/{session_id}")
 def get_session(session_id: str):
@@ -124,12 +147,23 @@ def ask(req: AskRequest, request: Request):
     except Exception as e:
         print(f"[ask] request_id={request_id} 问答失败：{e}")
         return AskResponse(answer=harness.error_message(e), verified=False,
-                           answer_status="error", citations=[])
+                           answer_status="error", citations=[],
+                           actual_citations=[], candidate_citations=[],
+                           candidate_chunks=[],
+                           trace={"request_id": request_id,
+                                  "error_code": getattr(e, "error_code", "internal_error")},
+                           error_code=getattr(e, "error_code", "internal_error"))
     logger.info("[%s] agent run done answer_status=%s", request_id,
                 result.get("answer_status", "refused"))
-    return AskResponse(answer=result["answer"], verified=result["verified"],
-                       answer_status=result.get("answer_status", "refused"),
-                       citations=result["citations"])
+    return AskResponse(
+        answer=result["answer"], verified=result["verified"],
+        answer_status=result.get("answer_status", "refused"),
+        citations=result.get("citations", []),
+        actual_citations=result.get("actual_citations", result.get("citations", [])),
+        candidate_citations=result.get("candidate_citations", []),
+        candidate_chunks=result.get("candidate_chunks", []),
+        trace=result.get("trace", {"request_id": request_id}),
+        error_code=result.get("error_code", ""))
 
 
 def _split_stream_chunks(text: str, max_chars: int = 24) -> list:
@@ -163,7 +197,9 @@ def ask_stream(req: AskRequest, request: Request):
     正确的取舍。首字延迟和 /ask 一样，好处是长答案不用等整段写完才看到。
     事件格式（每行 `data: {json}`，空行分隔）：
       {"type": "token", "text": "..."}  答案的一小块
-      {"type": "done", "verified": true/false, "answer_status": "verified", "citations": [...], "request_id": "..."}  结束
+      {"type": "done", "verified": ..., "answer_status": ..., "citations": [实际引用],
+       "actual_citations": [...], "candidate_citations": [...],
+       "candidate_chunks": [...], "trace": {...}, "request_id": "..."}  结束
       {"type": "error", "message": "...", "request_id": "..."}  出错（run 抛异常时）
     块与块之间不加人为延迟。
     """
@@ -187,6 +223,17 @@ def ask_stream(req: AskRequest, request: Request):
                     result.get("answer_status", "refused"))
         for chunk in _split_stream_chunks(result["answer"]):
             yield f"data: {json.dumps({'type': 'token', 'text': chunk}, ensure_ascii=False)}\n\n"
-        yield f"data: {json.dumps({'type': 'done', 'verified': result['verified'], 'answer_status': result.get('answer_status', 'refused'), 'citations': result['citations'], 'request_id': request_id}, ensure_ascii=False)}\n\n"
+        done = {
+            "type": "done", "verified": result["verified"],
+            "answer_status": result.get("answer_status", "refused"),
+            "citations": result.get("citations", []),
+            "actual_citations": result.get("actual_citations", result.get("citations", [])),
+            "candidate_citations": result.get("candidate_citations", []),
+            "candidate_chunks": result.get("candidate_chunks", []),
+            "trace": result.get("trace", {"request_id": request_id}),
+            "error_code": result.get("error_code", ""),
+            "request_id": request_id,
+        }
+        yield f"data: {json.dumps(done, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")

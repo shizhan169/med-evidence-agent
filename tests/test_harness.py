@@ -215,7 +215,7 @@ def test_injected_tool_call_params_rejected():
 # ---- run() 的 Harness 包装 ----
 
 def test_run_logs_start_end_with_same_request_id(monkeypatch, capsys):
-    def fake_inner(query, history, thread_id, use_pubmed):
+    def fake_inner(query, history, thread_id, use_pubmed, **kwargs):  # S1: offline/权限参数
         return {"answer": "x", "verified": True, "answer_status": "verified", "citations": []}
 
     monkeypatch.setattr(agent, "_run_inner", fake_inner)
@@ -231,7 +231,7 @@ def test_run_logs_start_end_with_same_request_id(monkeypatch, capsys):
 
 
 def test_run_generates_request_id_when_not_given(monkeypatch, capsys):
-    monkeypatch.setattr(agent, "_run_inner", lambda q, h, t, u: {"answer": "x", "verified": True, "answer_status": "verified", "citations": []})
+    monkeypatch.setattr(agent, "_run_inner", lambda q, h, t, u, **kwargs: {"answer": "x", "verified": True, "answer_status": "verified", "citations": []})
     agent.run("hi")
     log = capsys.readouterr().out
     assert "request_id=" in log

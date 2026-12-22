@@ -14,6 +14,7 @@ insufficient_evidence / llm_error）+ 部分回答（partial：只留已核实�
 import json
 import os
 import re
+import time
 from typing import TypedDict, List
 
 from .config import CHECKPOINTS_DB, LLM_BASE_URL, LLM_MODEL, PUBMED_CANDIDATE_K, PUBMED_TOP_K, get_api_key, tracing_enabled
@@ -21,13 +22,59 @@ from . import harness
 from .memory import MAX_HISTORY_CHARS, MAX_HISTORY_TURNS
 from . import memory
 from .prompts import load_prompt
-from .tools import call_tool, list_tools
+from .tools import call_tool, check_tool_permission, list_tools, tool_permission_context
 
 REFUSAL = "根据现有文献无法回答。"
 
 # 匹配所有 “论文名.pdf p.页码” 形式的引用，包括用分号并在一个括号里的多个引用；
 # “来源：” 前缀不计入文件名，否则和检索片段的 source 对不上
 CITE_RE = re.compile(r"(?:\[?来源：)?([^\s\[\]；,：]+\.pdf)\s+p\.(\d+)")
+
+
+def _degrade(state, kind, detail="", **extra):
+    """把一次降级/兜底追加进轨迹（返回新的 degradations 列表）。"""
+    items = list(state.get("degradations") or [])
+    item = {"kind": kind}
+    if detail:
+        item["detail"] = str(detail)
+    item.update(extra)
+    items.append(item)
+    return items
+
+
+def _policy_kwargs(state):
+    return {
+        "offline": bool(state.get("offline", False)),
+        "allowed_tools": state.get("allowed_tools"),
+        "forbidden_tools": state.get("forbidden_tools") or [],
+    }
+
+
+def _call_tool_for_state(state, name, **params):
+    """所有 agent 工具调用的统一入口：先按本轮策略校验，拦截时不执行
+    工具函数（规划/重试/降级都走这里，无法绕过）。"""
+    blocked = check_tool_permission(name, **_policy_kwargs(state))
+    if blocked:
+        return blocked
+    with tool_permission_context(**_policy_kwargs(state)):
+        return call_tool(name, **params)
+
+
+def _initial_state(query, history, history_summary, retrieval_query,
+                   use_pubmed=True, offline=False, allowed_tools=None,
+                   forbidden_tools=None):
+    return {
+        "query": query, "chunks": [], "draft": "", "final": "", "answer_status": "",
+        "route": {}, "plan": {}, "subtasks": [], "tool_calls": [], "figure": {}, "error": "",
+        "history": history, "history_summary": history_summary,
+        "retrieval_query": retrieval_query,
+        "retries": 0, "retry": False, "verify_failures": [], "retry_target": "",
+        "pubmed_results": [], "use_pubmed": use_pubmed,
+        "offline": bool(offline),
+        "allowed_tools": list(allowed_tools) if allowed_tools is not None else None,
+        "forbidden_tools": list(forbidden_tools or []),
+        "error_code": "", "retrieval_status": "", "degradations": [],
+    }
 
 
 class State(TypedDict):
@@ -77,6 +124,15 @@ class State(TypedDict):
     # use_pubmed 是本轮是否允许调 PubMed（评测传 False，保证 28 道题数字不变）
     pubmed_results: List[dict]
     use_pubmed: bool
+    # S1.5 统一工具权限：直接路由、规划、重试、降级共用同一份策略
+    offline: bool
+    allowed_tools: list
+    forbidden_tools: list
+    # S1.2/S1.3：故障与降级轨迹。error_code 非空表示依赖/空库等系统故障，
+    # 终态必须是 error，不能伪装成 refused；degradations 记录每次降级/兜底。
+    error_code: str
+    retrieval_status: str
+    degradations: List[dict]
 
 
 # PubMed 引用的格式：PubMed PMID:38395541（冒号后面可带空格，中文冒号也认）
@@ -232,6 +288,8 @@ def _route_after_router(state: State) -> str:
     if route.get("requires_planning"):
         return "planner"
     if route.get("requires_vision"):
+        # chart_read 被离线/权限拦截时仍进 chart_read 节点，由节点记录
+        # blocked 轨迹并降级到本地检索，不静默改路由。
         return "chart_read"
     if route.get("requires_external_search") and state.get("use_pubmed", True):
         return "pubmed"
@@ -322,27 +380,55 @@ def _rank_pubmed_results(results: list, en_query: str, top_k: int = PUBMED_TOP_K
 
 
 def pubmed_node(state: State):
-    """PubMed 工具节点：搜 PubMed（搜 + 取元数据，两次工具调用）。
-    调不通/没结果都返回 []，不抛异常——调用方按本地-only/拒答走，问答不断。
-    2026-11-26 改：先多取候选（PUBMED_CANDIDATE_K=30，按相关性排的池子），
-    再按题目相关性重排取前 10——之前问“最新文献”时按发表日期倒序取前 10，
-    最新但相关性差的把真正相关的顶下去了（2024 bioRxiv 常模建模、2023 海
-    马体那两篇直接相关，反而不在前 10 里）。"""
+    """PubMed 工具节点：先过统一权限，再搜 PubMed（搜 + 取元数据）。
+    被离线/allowed/forbidden 拦截时不启动 MCP 子进程，记录 blocked
+    tool_call 与 degradation，返回空结果走本地/拒答分支；普通外部失败
+    同样记录降级。候选池取 30 篇按相关性重排取前 10（旧行为不变）。"""
     from .mcp_tools import search_pubmed
 
+    tool_calls = list(state.get("tool_calls") or [])
+    blocked = check_tool_permission("pubmed_search", **_policy_kwargs(state))
+    if blocked or not state.get("use_pubmed", True):
+        reason = blocked["error"] if blocked else "use_pubmed=False，PubMed 已禁用"
+        tool_calls.append({"tool": "pubmed_search", "params": {},
+                           "result": None, "success": False,
+                           "error": reason, "error_code": "tool_forbidden",
+                           "blocked": True})
+        return {"pubmed_results": [], "tool_calls": tool_calls,
+                "degradations": _degrade(state, "pubmed_blocked", reason,
+                                         tool="pubmed_search")}
     query = state.get("retrieval_query") or state["query"]
     en_query = _to_pubmed_query(query)
-    candidates = search_pubmed(en_query, top_k=PUBMED_CANDIDATE_K, sort="relevance")
+    try:
+        with tool_permission_context(**_policy_kwargs(state)):
+            candidates = search_pubmed(en_query, top_k=PUBMED_CANDIDATE_K, sort="relevance")
+    except Exception as e:
+        tool_calls.append({"tool": "pubmed_search", "params": {"query": en_query},
+                           "result": None, "success": False, "error": str(e),
+                           "error_code": getattr(e, "error_code", "tool_error"),
+                           "blocked": getattr(e, "error_code", "") == "tool_forbidden"})
+        return {"pubmed_results": [], "tool_calls": tool_calls,
+                "degradations": _degrade(state, "pubmed_failed", e,
+                                         tool="pubmed_search")}
     results = _rank_pubmed_results(candidates, en_query)
     if results:
         print(f"[pubmed] 候选 {len(candidates)} 篇，取前 {len(results)} 篇：{', '.join(r['pmid'] for r in results)}")
-    return {"pubmed_results": results}
+    tool_calls.append({"tool": "pubmed_search", "params": {"query": en_query},
+                       "result": {"count": len(results)}, "success": True,
+                       "error": None, "blocked": False})
+    out = {"pubmed_results": results, "tool_calls": tool_calls}
+    if not results:
+        out["degradations"] = _degrade(state, "pubmed_zero_hit", en_query,
+                                       tool="pubmed_search")
+    return out
 
 
 def _route_after_retriever(state: State) -> str:
     """检索员之后：PubMed 关了（评测）→ 直接回答（没证据就拒答，和原来一样）；
     本地有证据且用户没问新文献 → 直接回答；本地没证据、或用户明确问新文献
     → 走 PubMed 工具节点（有结果就用 PubMed 回答，没结果再按老路走）。"""
+    if state.get("error_code"):
+        return "answerer"
     if not state.get("use_pubmed", True):
         return "answerer"
     if state.get("chunks") and not _asks_new_literature(state.get("query", "")):
@@ -400,7 +486,13 @@ def planner_node(state: State):
         goal, queries = _parse_plan(raw)
     except Exception as e:
         print(f"[planner] 拆解失败（{e}），退回单个子任务")
+        degradations = _degrade(state, "planner_failed", e)
+    else:
+        degradations = list(state.get("degradations") or [])
     if not queries:
+        if not degradations or degradations[-1].get("kind") != "planner_failed":
+            degradations = _degrade({**state, "degradations": degradations},
+                                    "planner_fallback_single_subtask")
         goal, queries = query, [query]
     subtasks = [
         {"task_id": f"S{i + 1}", "query": q, "status": "pending",
@@ -408,7 +500,8 @@ def planner_node(state: State):
         for i, q in enumerate(queries)
     ]
     print(f"[planner] {query} → {len(subtasks)} 个子任务")
-    return {"plan": {"goal": goal, "total": len(subtasks)}, "subtasks": subtasks}
+    return {"plan": {"goal": goal, "total": len(subtasks)}, "subtasks": subtasks,
+            "degradations": degradations}
 
 
 def _build_executor_prompt(subtask_query: str) -> str:
@@ -480,6 +573,9 @@ def executor_node(state: State):
     tool_calls = list(state.get("tool_calls") or [])
     chunks = list(state.get("chunks") or [])
     pubmed_results = list(state.get("pubmed_results") or [])
+    degradations = list(state.get("degradations") or [])
+    executor_error_code = ""
+    executor_error = ""
     steps = 0
     for st in subtasks:
         if steps >= MAX_EXECUTOR_STEPS:
@@ -498,13 +594,19 @@ def executor_node(state: State):
             tool_name, params = _parse_tool_call(raw)
             if tool_name in ("local_search", "pubmed_search") and not params.get("query"):
                 params["query"] = st.get("query", "")
-            result = call_tool(tool_name, **params)
+            result = _call_tool_for_state(state, tool_name, **params)
             steps += 1
             tool_calls.append({
                 "tool": tool_name, "params": params,
                 "result": result.get("data"), "success": result.get("success", False),
                 "error": result.get("error"),
+                "error_code": result.get("error_code"),
+                "blocked": bool(result.get("blocked")),
             })
+            if result.get("blocked"):
+                degradations = _degrade(
+                    {**state, "degradations": degradations},
+                    "tool_blocked", result.get("error"), tool=tool_name)
             # chart_read 占位：工具本身“成功”但返回 available=False，
             # 说明现在读不了图——子任务记 insufficient_evidence，不重试
             if (tool_name == "chart_read" and isinstance(result.get("data"), dict)
@@ -547,12 +649,25 @@ def executor_node(state: State):
                 continue
             st["status"] = "failed"
             st["result"] = result.get("error") or "工具执行失败"
+            if result.get("error_code") in ("empty_store", "retrieval_dependency_error"):
+                executor_error_code = result.get("error_code")
+                executor_error = result.get("error") or ""
+                degradations = _degrade(
+                    {**state, "degradations": degradations},
+                    "retrieval_dependency_error", result.get("error"),
+                    tool=tool_name, error_code=result.get("error_code"))
             break
     # 步骤上限打断时，正在跑的子任务改回 pending（它没执行完，不是失败）
     for st in subtasks:
         if st.get("status") == "running":
             st["status"] = "pending"
-    return {"subtasks": subtasks, "tool_calls": tool_calls, "chunks": chunks, "pubmed_results": pubmed_results}
+    out = {"subtasks": subtasks, "tool_calls": tool_calls, "chunks": chunks,
+           "pubmed_results": pubmed_results, "degradations": degradations}
+    if executor_error_code and not chunks and not pubmed_results:
+        # 全部证据都因空库/依赖失败拿不到：系统故障，不是子任务证据不足拒答
+        out.update({"error": executor_error, "error_code": executor_error_code,
+                    "retrieval_status": executor_error_code})
+    return out
 
 
 def _normalize_history(history) -> List[dict]:
@@ -600,25 +715,24 @@ def _extract_paper_and_figure(query: str):
 
 
 def chart_read_node(state: State):
-    """图表题节点（第二阶段 2.3）：VLM 读图。
-    先从问题里抽论文 + 图号，调 chart_read 工具拿 VLM 读图结果；
-    成功时把读图结果转成一个可引用片段（source=论文文件名、page=图所在页，
-    text=VLM 原文 + 图注），回答员按正常引用流程引用它，核查员按 (source, page)
-    校验。降级（数字对不上图注）时在片段里注明，回答员不把存疑数字当定论。
-    没图可读（本地没 PDF、图号找不到、VLM 调不通、问题里抽不出图号）时
-    退回 retriever（图注/正文路径），图表题不断答——老行为是兜底。"""
-    from .rag import retrieve
+    """图表题节点：VLM 读图（先过统一权限），没图/被拦截时降级 retriever。
+    降级必须进 degradations 轨迹；本地检索本身空库/依赖失败时记
+    error_code，终态 error，不伪装拒答。"""
+    from .rag import RetrievalError, retrieve
 
     query = state.get("query", "")
     tool_calls = list(state.get("tool_calls") or [])
+    degradations = list(state.get("degradations") or [])
     paper, figure_no = _extract_paper_and_figure(query)
     if paper and figure_no:
-        result = call_tool("chart_read", paper=paper, figure_no=figure_no, question=query)
+        result = _call_tool_for_state(
+            state, "chart_read", paper=paper, figure_no=figure_no, question=query)
         tool_calls.append({
             "tool": "chart_read",
             "params": {"paper": paper, "figure_no": figure_no, "question": query},
             "result": result.get("data"), "success": result.get("success", False),
-            "error": result.get("error"),
+            "error": result.get("error"), "error_code": result.get("error_code"),
+            "blocked": bool(result.get("blocked")),
         })
         data = result.get("data") or {}
         if result.get("success") and data.get("available"):
@@ -629,28 +743,78 @@ def chart_read_node(state: State):
             text = f"图注：{caption}\nVLM 读图：{reading}" if caption else reading
             if data.get("downgraded"):
                 text += "\n（注意：VLM 读出的部分数字与图注不符，以下数字可能不准）"
+                degradations = _degrade({**state, "degradations": degradations},
+                                        "vlm_reading_downgraded", tool="chart_read")
             chunk = {"source": source, "page": page, "text": text}
             figure = {"paper": source, "page": page, "figure_no": data.get("figure_no") or figure_no,
                       "image_path": "", "caption": caption}
-            return {"chunks": [chunk], "tool_calls": tool_calls, "figure": figure}
-        print(f"[chart_read] VLM 不可用（{data.get('reason') or result.get('error')}），退回 retriever")
+            return {"chunks": [chunk], "tool_calls": tool_calls, "figure": figure,
+                    "degradations": degradations}
+        reason = data.get("reason") or result.get("error") or "VLM 不可用"
+        print(f"[chart_read] VLM 不可用（{reason}），退回 retriever")
+        degradations = _degrade(
+            {**state, "degradations": degradations},
+            "chart_read_fallback_to_retriever", reason, tool="chart_read",
+            blocked=bool(result.get("blocked")))
     else:
         print("[chart_read] 问题里抽不出论文/图号，退回 retriever")
-    chunks = retrieve(state.get("retrieval_query") or query, top_k=10, llm_call=_call_llm)
-    return {"chunks": chunks, "tool_calls": tool_calls}
+        degradations = _degrade({**state, "degradations": degradations},
+                                "chart_read_fallback_to_retriever",
+                                "问题里抽不出论文/图号", tool="chart_read")
+    try:
+        with harness.node("retriever"):
+            chunks = retrieve(state.get("retrieval_query") or query, top_k=10, llm_call=_call_llm)
+    except RetrievalError as e:
+        tool_calls.append({"tool": "local_search", "params": {"query": query},
+                           "result": None, "success": False, "error": str(e),
+                           "error_code": e.error_code, "blocked": False})
+        degradations = _degrade({**state, "degradations": degradations},
+                                e.error_code, e, tool="local_search")
+        return {"chunks": [], "tool_calls": tool_calls, "degradations": degradations,
+                "error": str(e), "error_code": e.error_code,
+                "retrieval_status": e.status}
+    tool_calls.append({"tool": "local_search", "params": {"query": query},
+                       "result": {"count": len(chunks)}, "success": True,
+                       "error": None, "blocked": False})
+    return {"chunks": chunks, "tool_calls": tool_calls, "degradations": degradations,
+            "retrieval_status": "ok" if chunks else "zero_hit"}
 
 
 def retriever_node(state: State):
-    from .rag import retrieve
+    """本地检索节点：零命中返回空 chunks（可拒答）；空库/依赖失败记
+    error_code + degradation，终态 error。每次检索都记 local_search
+    tool_call，评测只读本次轨迹。"""
+    from .rag import RetrievalError, retrieve
 
-    # 追问已经由 _build_retrieval_query 改写成完整意思，检索用它；
-    # 没历史时 retrieval_query 就是原问题。把 _call_llm 传给 retrieve，
-    # 让它在内部把中文问题翻成英文再查向量（跨语言向量检索弱，Q09 的教训）；
-    # 没 key 时 _call_llm 返回空，翻译退回原问题，检索不断。
-    # 翻译那次 LLM 调用也算 retriever 节点的（node 上下文包着 retrieve）。
-    with harness.node("retriever"):
-        chunks = retrieve(state.get("retrieval_query") or state["query"], top_k=10, llm_call=_call_llm)
-    return {"chunks": chunks}
+    query = state.get("retrieval_query") or state["query"]
+    tool_calls = list(state.get("tool_calls") or [])
+    blocked = check_tool_permission("local_search", **_policy_kwargs(state))
+    if blocked:
+        tool_calls.append({"tool": "local_search", "params": {"query": query},
+                           "result": None, "success": False,
+                           "error": blocked["error"],
+                           "error_code": "tool_forbidden", "blocked": True})
+        return {"chunks": [], "tool_calls": tool_calls,
+                "degradations": _degrade(state, "tool_blocked", blocked["error"],
+                                         tool="local_search"),
+                "error": blocked["error"], "error_code": "tool_forbidden",
+                "retrieval_status": "blocked"}
+    try:
+        with harness.node("retriever"):
+            chunks = retrieve(query, top_k=10, llm_call=_call_llm)
+    except RetrievalError as e:
+        tool_calls.append({"tool": "local_search", "params": {"query": query},
+                           "result": None, "success": False, "error": str(e),
+                           "error_code": e.error_code, "blocked": False})
+        return {"chunks": [], "tool_calls": tool_calls,
+                "degradations": _degrade(state, e.error_code, e, tool="local_search"),
+                "error": str(e), "error_code": e.error_code,
+                "retrieval_status": e.status}
+    tool_calls.append({"tool": "local_search", "params": {"query": query},
+                       "result": {"count": len(chunks)}, "success": True,
+                       "error": None, "blocked": False})
+    return {"chunks": chunks, "tool_calls": tool_calls,
+            "retrieval_status": "ok" if chunks else "zero_hit"}
 
 
 def _call_llm(prompt: str) -> str:
@@ -703,6 +867,8 @@ def answerer_node(state: State):
     # 1.4 压缩：prompt 用的历史不是 state["history"] 原样——历史超限时，
     # 只拼最近 2 轮完整内容 + 摘要（memory.prompt_history），较早轮次在摘要里；
     # 没摘要时原样返回，和原来一模一样。
+    if state.get("error_code"):
+        return {"draft": f"[系统故障] {state.get('error') or state['error_code']}"}
     prompt_hist = memory.prompt_history(state.get("history") or [], state.get("history_summary") or [])
     pubmed_results = state.get("pubmed_results") or []
     if pubmed_results:
@@ -991,6 +1157,13 @@ def verifier_node(state: State):
     subtasks = state.get("subtasks") or []
 
     # --- 终态：不用重试 ---
+    if state.get("error_code") or draft.startswith("[系统故障]"):
+        # 空库/依赖/权限故障：error 终态，不写普通会话历史
+        failures = [{"subtask_id": "", "reason": state.get("error_code") or "dependency_error"}]
+        return {"final": "系统暂时不可用，请稍后重试。", "answer_status": "error",
+                "retry": False, "retry_target": "", "verify_failures": failures,
+                "error": state.get("error") or draft,
+                "error_code": state.get("error_code") or "dependency_error"}
     if draft == REFUSAL:
         # 回答员主动拒答：正确收尾，不是失败
         return {"final": draft, "answer_status": "refused", "retry": False,
@@ -999,10 +1172,10 @@ def verifier_node(state: State):
     if draft.startswith("[待接 LLM]"):
         # LLM 没调通：系统异常 error（不是知识不足的 refused），不重试
         failures = [{"subtask_id": "", "reason": "llm_error"}]
+        # 缺模型/LLM 故障记 error，且不写普通会话历史
         return {"final": draft, "answer_status": "error", "retry": False,
                 "retry_target": "", "verify_failures": failures,
-                "error": "LLM 调用失败",
-                **_append_turn_to_history(state, draft)}
+                "error": "LLM 调用失败", "error_code": "llm_error"}
     if not chunks and not pubmed_results:
         # 完全没证据：拒答（回答员这时本来就该返回 REFUSAL；防御性收尾）
         return {"final": REFUSAL, "answer_status": "refused", "retry": False,
@@ -1211,29 +1384,107 @@ def _dedupe_pubmed_citations(results: List[dict]) -> List[dict]:
     return out
 
 
-def _to_response(result: dict) -> dict:
-    # answer_status 是最终状态；verified 是兼容字段（旧调用方读它），
-    # 只有 answer_status == "verified" 时为 True，其余一律 False。
-    # answer_status 为空（还没定论就不该到这一步）时按 refused 处理。
-    # verify_failures 是 1.5 的失败归因 [{subtask_id, reason}]，没有失败时为空列表。
+def _actual_citations(answer: str, chunks: list, pubmed_results: list) -> list:
+    """正文实际引用：只认 final 正文里出现的引用，候选片段不算引用。
+    本地认 [来源：x.pdf p.N]；PubMed 认 PMID / DOI / 摘要原样引用，
+    并映射回候选文章的展示字段。顺序按正文出现顺序去重。"""
+    answer = answer or ""
+    out, seen = [], set()
+    chunk_by_key = {}
+    for c in chunks or []:
+        chunk_by_key.setdefault((str(c.get("source", "未知")), str(c.get("page", "?"))), c)
+    for m in CITE_RE.finditer(answer):
+        key = (m.group(1), m.group(2))
+        if key in seen:
+            continue
+        seen.add(key)
+        cand = chunk_by_key.get(key) or {}
+        page = cand.get("page", int(m.group(2)))
+        out.append({"source": m.group(1), "page": page})
+    if pubmed_results:
+        cited_pmids, cited_dois, abstract_pmids = _pubmed_refs(answer, pubmed_results)
+        doi_pmids = set()
+        if cited_dois:
+            for r in pubmed_results:
+                text = _norm_text(f"{r.get('title', '')} {r.get('abstract', '')}")
+                if any(d in text for d in cited_dois):
+                    doi_pmids.add(str(r.get("pmid", "")))
+        wanted = cited_pmids | abstract_pmids | doi_pmids
+        # 按正文 PMID 出现顺序优先，其余按候选顺序
+        ordered = []
+        for pmid in PMID_RE.findall(answer):
+            if pmid in wanted and pmid not in ordered:
+                ordered.append(pmid)
+        for r in pubmed_results:
+            pmid = str(r.get("pmid", ""))
+            if pmid in wanted and pmid not in ordered:
+                ordered.append(pmid)
+        by_pmid = {str(r.get("pmid", "")): r for r in pubmed_results}
+        for pmid in ordered:
+            r = by_pmid.get(pmid)
+            if r is None:
+                out.append({"source": "PubMed", "pmid": pmid})
+            else:
+                out.append({"source": "PubMed", "pmid": pmid,
+                            "title": r.get("title", ""), "journal": r.get("journal", ""),
+                            "year": r.get("year", "")})
+    return out
+
+
+def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
+    """State -> 对外响应。
+
+    citations 兼容字段 = actual_citations（正文实际引用），不再是候选
+    片段列表；candidate_chunks/candidate_citations 单独保留候选。
+    trace 记录本次 route/tools/retries/degradations/elapsed/request_id，
+    评测只读本次轨迹，不为评分重跑路由。
+    """
     answer_status = result.get("answer_status") or "refused"
     verified = answer_status == "verified"
     verify_failures = result.get("verify_failures") or []
+    chunks = result.get("chunks") or []
     pubmed_results = result.get("pubmed_results") or []
+    answer = result.get("final", REFUSAL)
+    actual = _actual_citations(answer, chunks, pubmed_results)
+    if answer_status in ("refused", "error"):
+        # 拒答/故障正文即使残留引用字样也不计实际引用
+        actual = []
+    candidate_citations = _dedupe_citations(chunks)
+    candidate_citations = [{"source": c.get("source"), "page": c.get("page")}
+                           for c in candidate_citations]
     if pubmed_results:
-        return {
-            "answer": result.get("final", REFUSAL),
-            "verified": verified,
-            "answer_status": answer_status,
-            "citations": _dedupe_pubmed_citations(pubmed_results),
-            "verify_failures": verify_failures,
-        }
+        candidate_citations = candidate_citations + _dedupe_pubmed_citations(pubmed_results)
+    tool_calls = result.get("tool_calls") or []
+    degradations = result.get("degradations") or []
+    trace = {
+        "request_id": request_id or result.get("request_id") or "",
+        "route": result.get("route") or {},
+        "tools": [tc.get("tool") for tc in tool_calls if tc.get("tool")],
+        "tool_calls": tool_calls,
+        "retries": result.get("retries", 0),
+        "degradations": degradations,
+        "fallbacks": degradations,
+        "elapsed_ms": elapsed_ms,
+        "elapsed_seconds": (round(elapsed_ms / 1000, 3) if elapsed_ms is not None else None),
+        "error_code": result.get("error_code") or "",
+        "retrieval_status": result.get("retrieval_status") or "",
+        "subtasks": result.get("subtasks") or [],
+        "offline": bool(result.get("offline", False)),
+        "allowed_tools": result.get("allowed_tools"),
+        "forbidden_tools": result.get("forbidden_tools") or [],
+    }
     return {
-        "answer": result.get("final", REFUSAL),
+        "answer": answer,
         "verified": verified,
         "answer_status": answer_status,
-        "citations": _dedupe_citations(result.get("chunks", [])),
+        "citations": actual,
+        "actual_citations": actual,
+        "candidate_citations": candidate_citations,
+        "candidate_chunks": chunks,
         "verify_failures": verify_failures,
+        "trace": trace,
+        "error": result.get("error") or "",
+        "error_code": result.get("error_code") or "",
     }
 
 
@@ -1264,7 +1515,10 @@ def _run_sequential(initial: dict) -> dict:
     return state
 
 
-def _run_with_graph(query: str, history=None, use_pubmed: bool = True) -> dict:
+def _run_with_graph(query: str, history=None, use_pubmed: bool = True,
+                    offline: bool = False, allowed_tools=None,
+                    forbidden_tools=None, request_id: str = None,
+                    started_at=None) -> dict:
     """无持久化的问答路径（原来的 run 逻辑）：建图、invoke，
     图不可用时退回顺序执行。
     1.4：传入的历史超限时，被截掉的轮次先摘要进 history_summary（调一次 LLM，
@@ -1274,27 +1528,34 @@ def _run_with_graph(query: str, history=None, use_pubmed: bool = True) -> dict:
         history_summary = memory.append_summary("", dropped, llm_call=_call_llm)
     history = kept
     retrieval_query = _build_retrieval_query(query, history)
-    initial = {
-        "query": query, "chunks": [], "draft": "", "final": "", "answer_status": "",
-        "route": {}, "plan": {}, "subtasks": [], "tool_calls": [], "figure": {}, "error": "",
-        "history": history, "history_summary": history_summary, "retrieval_query": retrieval_query,
-        "retries": 0, "retry": False, "verify_failures": [], "retry_target": "",
-        "pubmed_results": [], "use_pubmed": use_pubmed,
-    }
+    initial = _initial_state(query, history, history_summary, retrieval_query,
+                             use_pubmed=use_pubmed, offline=offline,
+                             allowed_tools=allowed_tools,
+                             forbidden_tools=forbidden_tools)
     try:
-        result = _build_graph().invoke(initial)
+        with tool_permission_context(offline=offline, allowed_tools=allowed_tools,
+                                     forbidden_tools=forbidden_tools):
+            result = _build_graph().invoke(initial)
     except Exception as e:
         print(f"[run] LangGraph 不可用，顺序执行：{e}")
-        result = _run_sequential(initial)
-    return _to_response(result)
+        with tool_permission_context(offline=offline, allowed_tools=allowed_tools,
+                                     forbidden_tools=forbidden_tools):
+            result = _run_sequential(initial)
+    elapsed_ms = ((time.monotonic() - started_at) * 1000
+                  if started_at is not None else None)
+    return _to_response(result, request_id=request_id, elapsed_ms=elapsed_ms)
 
 
-def run(query: str, history=None, thread_id=None, use_pubmed: bool = True, request_id: str = None) -> dict:
+def run(query: str, history=None, thread_id=None, use_pubmed: bool = True,
+        request_id: str = None, offline: bool = False, allowed_tools=None,
+        forbidden_tools=None) -> dict:
     """问答入口（Harness 包装，3.1 + 3.4）：每次问答生成一个 request_id，
     建一个 TokenBudget，全程挂在 ContextVar 上，_call_llm 每次调用都
     记耗时和 Token；开始和结束各记一条统一日志（request_id + 耗时 +
     累计 Token + 最终状态），一次问答的日志能用 request_id 串起来。
-    request_id 不给就新生成一个；真正的问答逻辑在 _run_inner。"""
+    request_id 不给就新生成一个；真正的问答逻辑在 _run_inner。
+    offline/allowed_tools/forbidden_tools 是本轮统一工具权限（默认不改变
+    普通产品行为；评测显式传 offline=True 并禁用出网工具）。"""
     rid = request_id or harness.new_request_id()
     budget = harness.TokenBudget()
     timer = harness.Timer()
@@ -1302,7 +1563,10 @@ def run(query: str, history=None, thread_id=None, use_pubmed: bool = True, reque
     token = harness.set_request_context(rid, budget)
     result = {}
     try:
-        result = _run_inner(query, history, thread_id, use_pubmed)
+        result = _run_inner(query, history, thread_id, use_pubmed,
+                            offline=offline, allowed_tools=allowed_tools,
+                            forbidden_tools=forbidden_tools, request_id=rid,
+                            started_at=time.monotonic())
     finally:
         harness.reset_request_context(token)
         harness.log_event(rid, "run",
@@ -1311,7 +1575,9 @@ def run(query: str, history=None, thread_id=None, use_pubmed: bool = True, reque
     return result
 
 
-def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True) -> dict:
+def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True,
+               offline: bool = False, allowed_tools=None, forbidden_tools=None,
+               request_id: str = None, started_at=None) -> dict:
     """问答入口。history 可选，不传就是原来的单轮问答；
     传了就是多轮：最近 6 轮进 prompt，追问拼上文去检索。
     thread_id 可选：传了就用 SQLite checkpointer 把这轮对话存下来，
@@ -1342,15 +1608,21 @@ def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True
                         history_summary = memory.append_summary(existing_summary, dropped, llm_call=_call_llm)
                     history = kept
                     retrieval_query = _build_retrieval_query(query, history)
-                    initial = {
-                        "query": query, "chunks": [], "draft": "", "final": "", "answer_status": "",
-                        "route": {}, "plan": {}, "subtasks": [], "tool_calls": [], "figure": {}, "error": "",
-                        "history": history, "history_summary": history_summary, "retrieval_query": retrieval_query,
-                        "retries": 0, "retry": False, "verify_failures": [], "retry_target": "",
-                        "pubmed_results": [], "use_pubmed": use_pubmed,
-                    }
-                    result = graph.invoke(initial, config=config)
-                    return _to_response(result)
+                    initial = _initial_state(
+                        query, history, history_summary, retrieval_query,
+                        use_pubmed=use_pubmed, offline=offline,
+                        allowed_tools=allowed_tools, forbidden_tools=forbidden_tools)
+                    with tool_permission_context(
+                            offline=offline, allowed_tools=allowed_tools,
+                            forbidden_tools=forbidden_tools):
+                        result = graph.invoke(initial, config=config)
+                    elapsed_ms = ((time.monotonic() - started_at) * 1000
+                                  if started_at is not None else None)
+                    return _to_response(result, request_id=request_id,
+                                        elapsed_ms=elapsed_ms)
             except Exception as e:
                 print(f"[run] checkpointer 不可用，退回无持久化：{e}")
-    return _run_with_graph(query, history, use_pubmed=use_pubmed)
+    return _run_with_graph(query, history, use_pubmed=use_pubmed, offline=offline,
+                           allowed_tools=allowed_tools,
+                           forbidden_tools=forbidden_tools,
+                           request_id=request_id, started_at=started_at)

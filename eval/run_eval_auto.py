@@ -1,113 +1,125 @@
-"""评测自动化：一键跑 28 题评测，自动和上一轮对比、按停表规则判通过/不通过。
+"""评测自动化（S1 基线报告）：跑评测、与上一轮对比、按新指标判基线。
 
-用法（在仓库根目录，先激活 medevidence 环境）：
-    python eval/run_eval_auto.py
+旧 12/15 停表规则已移除。S1 基线门槛（可配置阈值）：
+- error = 0（缺模型/空库/依赖故障不能混进基线）
+- 编造 = 0、禁用工具实际执行违规 = 0
+- 无状态/fully_correct 退步
+needs_review 题数如实报告，不冒充通过也不单独判失败（内容待人工复核）。
 
-流程：
-  1. 先把现有的 eval/results.json 读出来（上一轮），备份成 eval/results_prev.json；
-     没有上一轮就只报本轮数字、不对比。
-  2. 跑 eval/run_eval.py（28 道题，写新的 results.json + results.md）。
-  3. 逐题对比：哪些题退步了（上轮答出、这轮拒答，或引用命中变未命中）、
-     哪些进步了；汇总对比原 20 题和图表题。
-  4. 按停表规则判：原 20 题可回答已答 >= 12/15，且原 20 题没有新的严重退步
-     （上轮答出、这轮拒答，或引用命中 True→False）→ 通过，退出码 0；
-     否则不通过，退出码 1。
-  5. 对比报告写进 eval/results_compare.md，终端也打印一份。
-
-注意：完整评测只能在本地跑（需要 bge-m3 和 DeepSeek key），所以这不是
-GitHub Actions——GitHub 上跑不了。是本地一键 + 对比报告。
-
-新维度（2.4 扩展）：逐题对比也看路由正确性、引用状态和复杂任务完成度，
-老 results.json 没有这些字段时跳过，不误报。停表规则的“严重退步”现在也包括
-原 20 题的新维度退步（路由对变错、引用完全命中变不完全、完成度下降），
-因为路由和规划是框架的核心能力；图表题和多轮序列的退步只列出来，不单独判不通过。
+用法：
+    python eval/run_eval_auto.py [--questions dev.jsonl] [--allow-network]
+    python eval/run_eval_auto.py --recalculate eval/results.json
+默认离线：不调 PubMed/VLM，除非显式授权参数。
 """
+import argparse
 import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "eval") in sys.path:
+    sys.path.remove(str(ROOT / "eval"))
 sys.path.insert(0, str(ROOT))
 
-import run_eval  # noqa: E402
+from eval import run_eval  # noqa: E402
+from eval.scoring import recalculate_results  # noqa: E402
 
 RESULTS_JSON = ROOT / "eval" / "results.json"
 RESULTS_PREV_JSON = ROOT / "eval" / "results_prev.json"
 COMPARE_MD = ROOT / "eval" / "results_compare.md"
 
-# 停表规则：原 20 题可回答已答 >= 12/15
-STOP_MIN_ANSWERED = 12
+DEFAULT_THRESHOLDS = {
+    "max_errors": 0,
+    "max_fabrications": 0,
+    "max_forbidden_tool_violations": 0,
+}
+
+_STATUS_ORDER = {"error": 0, "refused": 1, "partial": 2, "verified": 3}
+
+
+def _status(record):
+    score = record.get("score") or {}
+    if score.get("status"):
+        return score["status"]
+    if record.get("error"):
+        return "error"
+    if record.get("answer_status"):
+        return record["answer_status"]
+    return "refused" if record.get("refused") else "verified"
 
 
 def _question_change(prev: dict, new: dict):
-    """一题两轮的变化。返回 (kind, description)：
-    kind 是 'regression'（退步）/ 'improvement'（进步）/ None（没变）。"""
     qid = new["id"]
-    if new.get("error") and not prev.get("error"):
-        return "regression", f"{qid}：上轮正常，这轮运行出错（{str(new['error'])[:40]}）"
-    if prev.get("error") and not new.get("error"):
-        return "improvement", f"{qid}：上轮运行出错，这轮正常"
-    if prev.get("error") and new.get("error"):
-        return None, ""
-    if prev["type"] == "应拒答":
-        if prev["refused"] and not new["refused"]:
+    prev_status, new_status = _status(prev), _status(new)
+    # 应拒答题：refused 是正确终态，回答了是编造退步
+    if new.get("type") == "应拒答" or new.get("answerable") is False:
+        if prev_status == "refused" and new_status in ("verified", "partial"):
             return "regression", f"{qid}：上轮正确拒答，这轮回答了（编造）"
-        if not prev["refused"] and new["refused"]:
+        if prev_status in ("verified", "partial") and new_status == "refused":
             return "improvement", f"{qid}：上轮编造，这轮正确拒答"
+        if new_status == "error" and prev_status != "error":
+            return "regression", f"{qid}：上轮 {prev_status}，这轮 error"
         return None, ""
-    # 可回答题
-    if not prev["refused"] and new["refused"]:
-        return "regression", f"{qid}：上轮答出，这轮拒答"
-    if prev["refused"] and not new["refused"]:
-        return "improvement", f"{qid}：上轮拒答，这轮答出"
-    if not prev["refused"] and not new["refused"]:
-        if prev["citation_hit"] and not new["citation_hit"]:
+    if prev_status != new_status:
+        if prev_status in ("verified", "partial") and new_status == "refused":
+            return "regression", f"{qid}：上轮答出，这轮拒答"
+        if prev_status == "refused" and new_status in ("verified", "partial"):
+            return "improvement", f"{qid}：上轮拒答，这轮答出"
+        if _STATUS_ORDER.get(new_status, 0) < _STATUS_ORDER.get(prev_status, 0):
+            return "regression", f"{qid}：状态 {prev_status} → {new_status}"
+        return "improvement", f"{qid}：状态 {prev_status} → {new_status}"
+    # 同状态下看新维度；旧记录缺字段时跳过，不误报
+    prev_score, new_score = prev.get("score") or {}, new.get("score") or {}
+    for key, label in (("citation_pair_recall", "正文引用配对召回"),
+                       ("fact_coverage", "必答事实覆盖")):
+        pv, nv = prev_score.get(key), new_score.get(key)
+        if pv is not None and nv is not None and pv != nv:
+            if nv < pv:
+                return "regression", f"{qid}：{label} {pv} → {nv}"
+            return "improvement", f"{qid}：{label} {pv} → {nv}"
+    if prev.get("citation_hit") and not new.get("citation_hit") \
+            and prev_status == new_status == "verified":
+        # 仅当新旧都有 citation_hit 字段时才用旧口径兜底
+        if "citation_hit" in prev and "citation_hit" in new:
             return "regression", f"{qid}：引用命中变未命中"
-        if not prev["citation_hit"] and new["citation_hit"]:
-            return "improvement", f"{qid}：引用未命中变命中"
-    # 新维度（只有两轮都有这个字段时才比；老 results.json 没有这些字段时跳过）
-    status_cn = {"full": "完全命中", "partial": "不完全命中", "miss": "未命中"}
-    comp_cn = {"complete": "完全完成", "partial": "部分完成", "incomplete": "未完成"}
-    prev_route = prev.get("route_correct")
-    new_route = new.get("route_correct")
+    if not prev.get("citation_hit") and new.get("citation_hit") \
+            and "citation_hit" in prev and "citation_hit" in new:
+        return "improvement", f"{qid}：引用未命中变命中"
+    prev_route, new_route = prev.get("route_correct"), new.get("route_correct")
     if prev_route is True and new_route is False:
         return "regression", f"{qid}：路由对变错"
     if prev_route is False and new_route is True:
         return "improvement", f"{qid}：路由错变对"
-    prev_status = prev.get("citation_status")
-    new_status = new.get("citation_status")
-    if prev_status and new_status and prev_status != new_status:
+    status_cn = {"full": "完全命中", "partial": "不完全命中", "miss": "未命中"}
+    prev_cs, new_cs = prev.get("citation_status"), new.get("citation_status")
+    if prev_cs and new_cs and prev_cs != new_cs:
         order = {"full": 2, "partial": 1, "miss": 0}
-        if order[new_status] < order[prev_status]:
-            return "regression", f"{qid}：引用从{status_cn[prev_status]}变{status_cn[new_status]}"
-        if order[new_status] > order[prev_status]:
-            return "improvement", f"{qid}：引用从{status_cn[prev_status]}变{status_cn[new_status]}"
-    prev_comp = prev.get("task_completion")
-    new_comp = new.get("task_completion")
+        if order.get(new_cs, 0) < order.get(prev_cs, 0):
+            return "regression", f"{qid}：引用从{status_cn[prev_cs]}变{status_cn[new_cs]}"
+        return "improvement", f"{qid}：引用从{status_cn[prev_cs]}变{status_cn[new_cs]}"
+    comp_cn = {"complete": "完全完成", "partial": "部分完成", "incomplete": "未完成"}
+    prev_comp, new_comp = prev.get("task_completion"), new.get("task_completion")
     if prev_comp and new_comp and prev_comp != new_comp:
         order = {"complete": 2, "partial": 1, "incomplete": 0}
         if order[new_comp] < order[prev_comp]:
             return "regression", f"{qid}：复杂任务完成度从{comp_cn[prev_comp]}变{comp_cn[new_comp]}"
-        if order[new_comp] > order[prev_comp]:
-            return "improvement", f"{qid}：复杂任务完成度从{comp_cn[prev_comp]}变{comp_cn[new_comp]}"
+        return "improvement", f"{qid}：复杂任务完成度从{comp_cn[prev_comp]}变{comp_cn[new_comp]}"
     return None, ""
 
 
 def compare_records(prev_records: list, new_records: list) -> dict:
-    """逐题对比两轮。返回 {"regressions": [...], "improvements": [...]}，
-    每条是 {"id", "section", "description"}。"""
     prev_by_id = {r["id"]: r for r in prev_records}
     regressions, improvements = [], []
     for new in new_records:
         prev = prev_by_id.get(new["id"])
         if prev is None:
             improvements.append({
-                "id": new["id"], "section": new["section"],
+                "id": new["id"], "section": new.get("section", ""),
                 "description": f"{new['id']}：新题（上轮没有）",
             })
             continue
         kind, desc = _question_change(prev, new)
-        entry = {"id": new["id"], "section": new["section"], "description": desc}
+        entry = {"id": new["id"], "section": new.get("section", ""), "description": desc}
         if kind == "regression":
             regressions.append(entry)
         elif kind == "improvement":
@@ -115,45 +127,84 @@ def compare_records(prev_records: list, new_records: list) -> dict:
     return {"regressions": regressions, "improvements": improvements}
 
 
-def stop_rule_verdict(new_summary: dict, regressions: list):
-    """按停表规则判：原 20 题可回答已答 >= 12/15，且原 20 题没有新的严重退步。
-    严重退步 = 原 20 题的退步（拒答、引用命中丢了、应拒答题被回答了）；
-    图表题的退步只列出来、不单独判不通过（图表题还在基线阶段）。
-    返回 (passed, reasons)，reasons 是不通过的原因列表（通过时为空）。"""
+def _metrics_of(summary: dict) -> dict:
+    if not isinstance(summary, dict):
+        return {}
+    return summary.get("metrics") or summary
+
+
+def baseline_verdict(new_summary: dict, regressions: list, thresholds: dict = None):
+    """S1 基线判定（替代旧停表规则）。返回 (passed, reasons)。
+    summary 可以是完整 summary（含 metrics）或 metrics 本身；
+    缺新指标时明确报缺失，不用旧口径冒充。"""
+    metrics = _metrics_of(new_summary)
+    limits = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
     reasons = []
-    orig = new_summary.get("original", {})
-    answered = orig.get("answerable_answered", 0)
-    if answered < STOP_MIN_ANSWERED:
-        reasons.append(f"原 20 题可回答已答 {answered}/15，低于 {STOP_MIN_ANSWERED} 道")
-    serious = [r for r in regressions if r["section"] == "original"]
-    if serious:
-        reasons.append("原 20 题新增严重退步：\n" + "\n".join(f"  - {r['description']}" for r in serious))
+    counts = metrics.get("status_counts")
+    if not counts or "total" not in metrics:
+        return False, ["缺少 S1 新指标（metrics.status_counts/total），"
+                       "请用新评测器重跑或离线重算后再判基线"]
+    if sum(counts.values()) != metrics["total"]:
+        reasons.append(
+            f"状态计数 {counts} 与总题数 {metrics['total']} 不一致（分母不完整）")
+    errors = counts.get("error", 0)
+    if errors > limits["max_errors"]:
+        reasons.append(f"error {errors} 题，超过基线门槛 {limits['max_errors']}")
+    fabrications = metrics.get("fabrication_count", 0)
+    if fabrications > limits["max_fabrications"]:
+        reasons.append(f"编造 {fabrications} 次，超过基线门槛 {limits['max_fabrications']}")
+    violations = metrics.get("forbidden_tool_violations", 0)
+    if violations > limits["max_forbidden_tool_violations"]:
+        reasons.append(
+            f"禁用工具实际执行违规 {violations} 次，"
+            f"超过基线门槛 {limits['max_forbidden_tool_violations']}")
+    if regressions:
+        reasons.append("新增退步：\n" + "\n".join(
+            f"  - {r['description']}" for r in regressions))
     return (not reasons), reasons
 
 
+# 旧名兼容：语义已是 S1 基线判定，不再是 12/15 停表
+stop_rule_verdict = baseline_verdict
+
+
 def _summary_line(summary: dict) -> str:
-    orig, fig = summary.get("original", {}), summary.get("figure", {})
-    base = (
-        f"原 20 题：可回答已答 {orig.get('answerable_answered')}/{orig.get('answerable_total')}，"
-        f"引用准确率 {orig.get('citation_accuracy', 0):.1%}，"
-        f"应拒答 {orig.get('should_refuse_correct')}/{orig.get('should_refuse_total')}，"
-        f"编造 {orig.get('fabrication_count')} 次；"
-        f"图表 {fig.get('total')} 题：可回答已答 {fig.get('answerable_answered')}/{fig.get('answerable_total')}，"
-        f"引用准确率 {fig.get('citation_accuracy', 0):.1%}，"
-        f"应拒答 {fig.get('should_refuse_correct')}/{fig.get('should_refuse_total')}，"
-        f"编造 {fig.get('fabrication_count')} 次"
-    )
+    metrics = _metrics_of(summary)
+    counts = metrics.get("status_counts") or {}
+    if counts:
+        base = (
+            f"总 {metrics.get('total')} 题：verified {counts.get('verified', 0)} / "
+            f"partial {counts.get('partial', 0)} / refused {counts.get('refused', 0)} / "
+            f"error {counts.get('error', 0)}；"
+            f"正文引用配对召回 {metrics.get('citation_pair_recall')}；"
+            f"拒答正确 {metrics.get('should_refuse_correct')}/"
+            f"{metrics.get('should_refuse_total')}；编造 {metrics.get('fabrication_count')} 次；"
+            f"needs_review {metrics.get('needs_review_count')} 题；"
+            f"store_count {metrics.get('store_count')}"
+        )
+    else:
+        orig, fig = summary.get("original", {}), summary.get("figure", {})
+        base = (
+            f"原 20 题：可回答已答 {orig.get('answerable_answered')}/{orig.get('answerable_total')}，"
+            f"引用准确率 {orig.get('citation_accuracy', 0):.1%}，"
+            f"应拒答 {orig.get('should_refuse_correct')}/{orig.get('should_refuse_total')}，"
+            f"编造 {orig.get('fabrication_count')} 次；"
+            f"图表 {fig.get('total')} 题：可回答已答 {fig.get('answerable_answered')}/"
+            f"{fig.get('answerable_total')}"
+        )
     router = summary.get("router") or {}
     planning = summary.get("planning") or {}
     vlm = summary.get("vlm") or {}
     mt = summary.get("multiturn") or {}
     extra = []
     if router:
-        extra.append(f"路由 {router.get('correct')}/{router.get('total')}，准确率 {router.get('accuracy', 0):.1%}")
+        extra.append(f"路由 {router.get('correct')}/{router.get('total')}，"
+                     f"准确率 {router.get('accuracy', 0):.1%}")
     if planning:
         extra.append(f"planning 完全完成 {planning.get('complete')}/{planning.get('total')}")
     if vlm:
-        extra.append(f"VLM 引用准确率 {vlm.get('citation_accuracy', 0):.1%}，vision 路由 {vlm.get('vision_routed')}/{vlm.get('total')}")
+        extra.append(f"VLM 引用准确率 {vlm.get('citation_accuracy', 0):.1%}，"
+                     f"vision 路由 {vlm.get('vision_routed')}/{vlm.get('total')}")
     if mt:
         extra.append(f"多轮 {mt.get('total_turns')} 轮")
     if extra:
@@ -162,18 +213,18 @@ def _summary_line(summary: dict) -> str:
 
 
 def build_compare_markdown(prev_summary: dict, new_summary: dict, comparison: dict,
-                            passed: bool, reasons: list) -> str:
-    """对比报告（写进 eval/results_compare.md 的全文）。"""
+                           passed: bool, reasons: list) -> str:
     lines = [
-        "# 评测对比（上一轮 vs 本轮）",
+        "# 评测对比（上一轮 vs 本轮，S1 基线口径）",
         "",
         f"## 结论：{'通过' if passed else '不通过'}",
         "",
     ]
     if passed:
-        lines.append("停表规则：原 20 题可回答已答 >= 12/15，且原 20 题没有新的严重退步。")
+        lines.append("S1 基线门槛：error=0、编造=0、禁用工具违规=0、无新增退步。"
+                     "needs_review 题数见汇总，内容待人工复核。")
     else:
-        lines.append("停表规则不通过，原因：")
+        lines.append("S1 基线不通过，原因：")
         lines += [f"- {r}" for r in reasons]
     lines += [
         "",
@@ -185,27 +236,24 @@ def build_compare_markdown(prev_summary: dict, new_summary: dict, comparison: di
         "## 退步",
         "",
     ]
-    if comparison["regressions"]:
-        lines += [f"- {r['description']}" for r in comparison["regressions"]]
-    else:
-        lines.append("- 无")
+    lines += [f"- {r['description']}" for r in comparison["regressions"]] or ["- 无"]
     lines += ["", "## 进步", ""]
-    if comparison["improvements"]:
-        lines += [f"- {r['description']}" for r in comparison["improvements"]]
-    else:
-        lines.append("- 无")
+    lines += [f"- {r['description']}" for r in comparison["improvements"]] or ["- 无"]
     lines += [
         "",
         "## 说明",
         "",
-        "- 引用未命中不一定是编造，可能是检索没找到对应片段，需结合回答原文人工判断。",
-        "- 完整回答原文见 eval/results.json；上一轮见 eval/results_prev.json。",
+        "- 引用分只认正文实际引用，候选片段不给分；error 占总分母。",
+        "- 内容事实无法确定性判定的题标 needs_review，不冒充通过。",
+        "- 完整记录见 eval/results.json；上一轮见 eval/results_prev.json。",
         "",
     ]
     return "\n".join(lines)
 
 
-def main():
+def main(questions_file=None, allow_network: bool = False,
+         allow_pubmed: bool = False, allow_vlm: bool = False,
+         expected_chunk_count=None):
     prev = None
     if RESULTS_JSON.exists():
         prev = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
@@ -213,40 +261,35 @@ def main():
             json.dumps(prev, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"上一轮结果已备份到 {RESULTS_PREV_JSON}")
     else:
-        print("没有上一轮结果（eval/results.json 不存在），只跑本轮、不对比。")
-    # 跑评测（写新的 results.json + results.md）
-    run_eval.main()
+        print("没有上一轮结果，只跑本轮 S1 基线、不对比。")
+    run_eval.main(questions_file=questions_file, allow_network=allow_network,
+                  allow_pubmed=allow_pubmed, allow_vlm=allow_vlm,
+                  expected_chunk_count=expected_chunk_count)
     new = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
-    new_summary = new["summary"]
-    print()
-    print("本轮：" + _summary_line(new_summary))
+    new_summary = {**new.get("summary", {}), "metrics": new.get("metrics", {})}
+    print("\n本轮：" + _summary_line(new_summary))
     if prev is None:
-        print("没有上一轮可对比。")
-        return 0
-    prev_summary = prev["summary"]
+        passed, reasons = baseline_verdict(new_summary, [])
+        print("结论：" + ("S1 基线通过" if passed else "S1 基线不通过：" + "；".join(reasons)))
+        return 0 if passed else 1
+    prev_summary = {**prev.get("summary", {}), "metrics": prev.get("metrics", {})}
+    # 上一轮是旧口径时先离线重算再对比，避免旧候选引用口径误报
+    if not prev.get("metrics"):
+        prev_recalc = recalculate_results(prev)
+        prev_records = prev_recalc["records"]
+        prev_summary = {**prev_summary, "metrics": prev_recalc["metrics"]}
+    else:
+        prev_records = prev["records"]
     print("上一轮：" + _summary_line(prev_summary))
-    comparison = compare_records(prev["records"], new["records"])
-    passed, reasons = stop_rule_verdict(new_summary, comparison["regressions"])
-    print()
-    if comparison["regressions"]:
-        print("退步：")
-        for r in comparison["regressions"]:
-            print(f"  - {r['description']}")
-    else:
-        print("退步：无")
-    if comparison["improvements"]:
-        print("进步：")
-        for r in comparison["improvements"]:
-            print(f"  - {r['description']}")
-    else:
-        print("进步：无")
-    print()
-    if passed:
-        print("结论：通过（停表规则：原 20 题可回答已答 >= 12/15，且无新的严重退步）")
-    else:
-        print("结论：不通过")
-        for r in reasons:
-            print(f"  - {r}")
+    comparison = compare_records(prev_records, new["records"])
+    passed, reasons = baseline_verdict(new_summary, comparison["regressions"])
+    for label, items in (("退步", comparison["regressions"]),
+                         ("进步", comparison["improvements"])):
+        print(f"\n{label}：")
+        print("\n".join(f"  - {r['description']}" for r in items) if items else "  无")
+    print("\n结论：" + ("通过（S1 基线）" if passed else "不通过（S1 基线）"))
+    for r in reasons:
+        print(f"  - {r}")
     COMPARE_MD.write_text(
         build_compare_markdown(prev_summary, new_summary, comparison, passed, reasons),
         encoding="utf-8")
@@ -255,4 +298,22 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description="MedEvidence 评测自动化（S1 基线）")
+    parser.add_argument("--questions", default=None)
+    parser.add_argument("--allow-network", action="store_true",
+                        help="显式授权 PubMed+VLM 出网（默认离线禁止）")
+    parser.add_argument("--allow-pubmed", action="store_true")
+    parser.add_argument("--allow-vlm", action="store_true")
+    parser.add_argument("--expected-chunk-count", type=int, default=None)
+    parser.add_argument("--recalculate", default=None,
+                        help="离线重算已有结果 JSON（B0/B1），不跑 agent")
+    parser.add_argument("--output-json", default=None)
+    args = parser.parse_args()
+    if args.recalculate:
+        out = run_eval.recalculate_file(args.recalculate, args.questions,
+                                        args.output_json)
+        print(json.dumps(out["metrics"], ensure_ascii=False, indent=2))
+        sys.exit(0)
+    sys.exit(main(questions_file=args.questions, allow_network=args.allow_network,
+                  allow_pubmed=args.allow_pubmed, allow_vlm=args.allow_vlm,
+                  expected_chunk_count=args.expected_chunk_count))

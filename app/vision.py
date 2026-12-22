@@ -187,6 +187,9 @@ def _default_vlm_call(image_bytes, prompt_text):
     """真实 VLM 调用：Qwen-VL，走 OpenAI 兼容接口。key 用 get_vlm_api_key()
    （优先 VLM_API_KEY，没填就跟 LLM 用同一个）。没 key 时直接报错，
     调用方转成 available=False，不让问答断掉。"""
+    from .tools import assert_tool_allowed
+
+    assert_tool_allowed("chart_read")
     api_key = get_vlm_api_key()
     if not api_key:
         raise RuntimeError("没有 API key，无法调用 VLM")
@@ -210,8 +213,13 @@ def call_vlm(image_bytes, question, caption="", vlm_call=None):
     """调 VLM 读一张图。vlm_call 是注入的调用函数（测试用假 VLM），
     不传时用真实 Qwen-VL。返回 VLM 的原始回答文本。"""
     prompt = _chart_reader_prompt(question, caption)
-    fn = vlm_call or _default_vlm_call
-    return fn(image_bytes, prompt)
+    if vlm_call is None:
+        # 真实 VLM 出网前统一权限校验；注入的假 vlm_call 是测试替身，不出网。
+        from .tools import assert_tool_allowed
+
+        assert_tool_allowed("chart_read")
+        return _default_vlm_call(image_bytes, prompt)
+    return vlm_call(image_bytes, prompt)
 
 
 def _find_figure_page(pdf_path, page):

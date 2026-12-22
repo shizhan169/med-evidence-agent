@@ -1,154 +1,105 @@
-"""评测运行脚本：逐题调用 app.agent.run，输出结果与中文总结。
+"""评测运行脚本（S1）：题目元数据为主，轨迹评分，离线默认安全。
 
-用法（在仓库根目录，先激活 medevidence 环境）：
-    python eval/run_eval.py
+用法（仓库根目录）：
+    python eval/run_eval.py [--questions dev.jsonl]
+    python eval/run_eval.py --recalculate eval/results.json [--questions dev.jsonl]
+    python eval/run_eval.py --allow-network   # 显式授权 PubMed+VLM 出网
 
-题库 28 道：原 20 道（Q01–Q15 可回答、R01–R05 应拒答）+ 图表 8 道
-（F01–F06 可回答、FR01–FR02 应拒答）。汇总分开报两组数字（原 20 题和
-图表 8 题），口径一致；results.json 里总体 + original + figure 三层。
+默认离线安全：use_pubmed=False、禁止 chart_read(VLM)/pubmed_search
+真实调用；只有显式 --allow-pubmed/--allow-vlm/--allow-network 才放行。
+普通产品入口默认不变（app.agent.run 默认 use_pubmed=True、offline=False）。
 
-输出：
-    eval/results.json  每题完整记录（问题、回答、引用、核查结果）
-    eval/results.md    中文总结：总数、已答/拒答、应拒答正确数、引用准确率、逐题表
+评分只读本次响应 trace（route/tools/retries/degradations），禁止为评分
+再跑路由。引用分只认正文实际引用，候选片段不给分。error/partial/
+refused/verified 互斥，error 占总分母。评测前核对 store count 与预期
+chunk count 并记入 metrics；store 不可用时 loud stop，不跑假评测。
 
-指标定义：
-    已答 / 拒答：回答的第一句里是否出现"无法回答"。
-    不用固定开头匹配：模型有时会在"根据现有文献"和"无法回答"之间
-    插词（如"根据现有文献片段无法回答……"），开头匹配会漏判（第七轮
-    Q09 就是这么漏的）。只看第一句，是因为已答题的后半句也可能出现
-    "无法回答"（如 Q03 第五轮"峰值后至 50 岁前的具体变化，根据现有文献
-    片段无法回答"），那是部分拒答不是整题拒答。
-    应拒答答对：应拒答题被正确拒答的题数。
-    引用命中：可回答题返回的引用里包含预期来源（论文 + 页码）。
-    注意 run() 返回的引用是检索到的片段列表，所以引用命中实际度量的是
-    检索是否召回了预期来源，不是答案里写的引用是否正确。
-    引用准确率：引用命中的可回答题数 / 已回答的可回答题数。
-    编造次数：应拒答题被回答的次数（明确无依据却给出回答），目标 0 次。
-    答对率：需人工核对回答与预期答案是否一致，脚本不自动判，
-    核对时看 results.md 逐题表里的回答原文。
-
-新维度（2.4 扩展）：
-    路由正确性：每题单独调一次 router_node 拿实际路由，和期望路由
-    （Q04/Q12 走 planning，R05 走外部搜索，F/FR 题走 vision，其余简单问答）
-    四项 flag 全对才算对。期望路由写在 expected_route 里。
-    复杂任务完成度：planning 题按 answer_status 分 complete / partial /
-    incomplete，partial 时列出失败的子任务。
-    VLM 图表理解：图表题的答出率、引用准确率、走 vision 路由的比例。
-    当前 chart_read 还是占位，这里是图注和文本路径的基线。
-    跨文档多来源引用：预期来源支持多来源（题库里用分号隔开，或写在
-    SECONDARY_SOURCES 里）。citation_status 是 full / partial / miss，
-    只引了一篇就是 partial，不算完全命中。citation_hit 只在 full 时为真。
-    多轮序列：MULTITURN_SEQUENCES 里定义追问题串，按顺序跑，每轮把历史
-    传给 agent。结果单独记在 section=multiturn 的记录里。
-    耗时统计：每题耗时记在记录里，汇总给总耗时、平均、最慢 3 道。
-    Token 数 run() 不返回，精确值要看 LangSmith trace。
-    工具选择：每题记期望工具路径（tool_path），供人工判断；严格核查
-    需要 run() 返回实际调了哪些工具，那是 app 层的改动，这里不做。
+旧 Markdown 题库仍可跑（legacy_migration 兼容迁移，见 eval/scoring.py），
+以便 B0/B1 用新规则重算；新题用 JSONL schema 自带元数据。
 """
-
 import argparse
+import inspect
 import json
-import re
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# 直接运行脚本时，eval/datasets 会被识别为顶层 datasets 包，
-# 使 sentence-transformers 误以为已安装 Hugging Face datasets。
 if str(ROOT / "eval") in sys.path:
     sys.path.remove(str(ROOT / "eval"))
 sys.path.insert(0, str(ROOT))
 
-from app.agent import router_node, run  # noqa: E402
+from app.agent import run  # noqa: E402
+from eval import scoring  # noqa: E402
+from eval.scoring import (  # noqa: E402
+    LEGACY_SECONDARY_SOURCES,
+    is_refusal,
+    load_questions,
+    normalize_question,
+    parse_sources,
+    recalculate_results,
+    score_record,
+    summarize_scores,
+)
 
 QUESTIONS_FILE = ROOT / "eval" / "test_questions.md"
 RESULTS_JSON = ROOT / "eval" / "results.json"
 RESULTS_MD = ROOT / "eval" / "results.md"
-# 冻结测试题（阶段验收专用）：T01–T10，只在阶段验收时跑一次。
-# 单独的题目文件和结果文件，不覆盖开发集的 results.json。
 FROZEN_QUESTIONS_FILE = ROOT / "eval" / "datasets" / "test_questions_frozen.md"
 FROZEN_RESULTS_JSON = ROOT / "eval" / "results_frozen.json"
 FROZEN_RESULTS_MD = ROOT / "eval" / "results_frozen.md"
 
-BLOCK_RE = re.compile(r"^###\s+(Q\d+|R\d+|FR\d+|F\d+|T\d+)\s*$", re.M)
-FIELD_RE = re.compile(r"^(问题|类型|预期答案|预期来源|拒答原因)：(.*)$")
-SOURCE_RE = re.compile(r"^(.+\.pdf)\s+p\.(.+)$")  # 页码部分容忍 "3、p.5" / "3、5" 两种写法
-
-
-def parse_sources(source_text: str) -> list:
-    """解析预期来源文本，返回来源列表，每个是 {"file": 文件名, "pages": [页码]}。
-    支持多来源：用分号隔开，例如 "a.pdf p.1; b.pdf p.2、p.3"。
-    单来源就是只有一个元素的列表；空文本返回空列表。"""
-    sources = []
-    if not source_text:
-        return sources
-    for part in re.split(r"[;；]", source_text):
-        part = part.strip()
-        if not part:
-            continue
-        m = SOURCE_RE.match(part)
-        if m:
-            sources.append({
-                "file": m.group(1),
-                "pages": [int(n) for n in re.findall(r"\d+", m.group(2))],
-            })
-    return sources
-
-
-# 跨文档题的次要来源。题库文件头的说明：Q18 的第二篇是 Pomponio 2020 p.2-3，
-# Q19 的第二篇是 Ho 2026 p.2。题库的“预期来源”字段目前只写主来源，
-# 所以次要来源先写在这里；等题库改成“来源1; 来源2”格式后，parse_sources
-# 会直接读出来，这里只补还没写进题库的。
-SECONDARY_SOURCES = {
-    "Q18": [{"file": "2020-pomponio-harmonization-mri-datasets.pdf", "pages": [2, 3]}],
-    "Q19": [{"file": "2026-ho-unified-multi-cohort-harmonisation.pdf", "pages": [2]}],
-}
-
-# 路由预期：按框架设计，哪些题应该走哪条路。
-# Q04/Q12 要拆解；R05 要查外部；F/FR 题要读图；其余是简单事实问答。
+# 兼容旧 import；主逻辑已移到 scoring 的显式 legacy_migration 表
+SECONDARY_SOURCES = LEGACY_SECONDARY_SOURCES
 PLANNING_QUESTIONS = {"Q04", "Q12"}
 EXTERNAL_QUESTIONS = {"R05"}
 
 
-def expected_route(qid: str) -> dict:
-    """这道题期望的路由（四项 flag）。"""
-    if qid in PLANNING_QUESTIONS:
-        return {"task_type": "complex", "requires_planning": True,
-                "requires_external_search": False, "requires_vision": False}
-    if qid in EXTERNAL_QUESTIONS:
-        return {"task_type": "simple", "requires_planning": False,
-                "requires_external_search": True, "requires_vision": False}
-    if qid.startswith("F"):
-        return {"task_type": "simple", "requires_planning": False,
-                "requires_external_search": False, "requires_vision": True}
-    return {"task_type": "simple", "requires_planning": False,
-            "requires_external_search": False, "requires_vision": False}
+def parse_questions(path: Path) -> list:
+    """加载题库：.jsonl 新 schema / .md 旧兼容迁移。"""
+    return load_questions(path)
+
+
+def expected_route(question) -> dict:
+    """期望路由 flags。传题目 dict 时以 allowed_routes 元数据为准；
+    传题号字符串时走显式 legacy_migration（旧测试/旧题兼容）。"""
+    if isinstance(question, dict):
+        q = normalize_question(question)
+        allowed = q.get("allowed_routes") or []
+    else:
+        allowed = scoring._legacy_allowed_routes(str(question))
+    route = {"task_type": "simple", "requires_planning": False,
+             "requires_external_search": False, "requires_vision": False}
+    for item in allowed:
+        if isinstance(item, dict):
+            route.update({k: v for k, v in item.items() if k in route})
+            continue
+        name = scoring._ROUTE_ALIASES.get(str(item), str(item))
+        if name == "planning":
+            route["requires_planning"] = True
+            route["task_type"] = "complex"
+        elif name == "vision":
+            route["requires_vision"] = True
+        elif name == "external_search":
+            route["requires_external_search"] = True
+    return route
 
 
 def route_correct(actual: dict, expected: dict):
-    """实际路由和期望路由是否一致（四项 flag 全对）。
-    actual 为空表示没拿到路由，返回 None（不计入统计）。"""
     if not actual:
         return None
     return all(actual.get(k) == v for k, v in expected.items())
 
 
 def task_completion(answer_status: str, verify_failures=None):
-    """复杂任务完成度（只对 planning 题有意义）。
-    verified 是 complete；partial 是 partial；refused/error 是 incomplete。
-    返回 (completion, failed_subtask_ids)。"""
     if answer_status == "verified":
         return "complete", []
     if answer_status == "partial":
-        failed = [f.get("subtask_id", "") for f in (verify_failures or [])]
-        return "partial", failed
+        return "partial", [f.get("subtask_id", "") for f in (verify_failures or [])]
     return "incomplete", []
 
 
 def expected_tool_path(route: dict) -> str:
-    """按路由，这道题应该走什么工具路径（只作记录，供人工判断工具选择是否合理）。
-    run() 不返回实际调了哪些工具，所以这里只能记期望路径，不能严格核查。"""
     if not route:
         return "unknown"
     if route.get("requires_planning"):
@@ -160,62 +111,24 @@ def expected_tool_path(route: dict) -> str:
     return "local_search"
 
 
-def parse_questions(path: Path) -> list:
-    """解析 test_questions.md，返回题目列表（dict）。"""
-    text = path.read_text(encoding="utf-8")
-    blocks = [(m.group(1), m.start()) for m in BLOCK_RE.finditer(text)]
-    questions = []
-    for i, (qid, start) in enumerate(blocks):
-        end = blocks[i + 1][1] if i + 1 < len(blocks) else len(text)
-        fields = {}
-        for line in text[start:end].splitlines():
-            m = FIELD_RE.match(line.strip())
-            if m:
-                fields[m.group(1)] = m.group(2).strip()
-        q = {
-            "id": qid,
-            "section": "frozen" if qid.startswith("T") else ("figure" if qid.startswith("F") else "original"),
-            "question": fields.get("问题", ""),
-            "type": fields.get("类型", ""),
-            "expected_answer": fields.get("预期答案", ""),
-            "expected_source": fields.get("预期来源", ""),
-            "refuse_reason": fields.get("拒答原因", ""),
-        }
-        q["expected_sources"] = parse_sources(q["expected_source"])
-        # 跨文档题补次要来源：还没写进题库的才补，已写分号格式的不重复。
-        for extra in SECONDARY_SOURCES.get(qid, []):
-            if extra["file"] not in [s["file"] for s in q["expected_sources"]]:
-                q["expected_sources"].append(extra)
-        if q["expected_sources"]:
-            q["expected_file"] = q["expected_sources"][0]["file"]
-            q["expected_pages"] = q["expected_sources"][0]["pages"]
-        else:
-            q["expected_file"] = ""
-            q["expected_pages"] = []
-        questions.append(q)
-    return questions
-
-
 def citation_hit(citations: list, expected_file: str, expected_pages: list) -> bool:
-    """返回的引用里是否包含预期来源（论文 + 任一预期页码）。"""
+    """实际引用列表里是否包含预期来源。调用方须传 actual_citations，
+    传候选列表会重演旧口径错误。"""
     if not expected_file or not expected_pages:
         return False
-    for c in citations:
-        if c.get("source") == expected_file and int(c.get("page", -1)) in expected_pages:
+    for c in citations or []:
+        try:
+            page = int(c.get("page", -1))
+        except (TypeError, ValueError):
+            continue
+        if (c.get("source") or c.get("file")) == expected_file and page in expected_pages:
             return True
     return False
 
 
 def citation_status(citations: list, expected_sources: list):
-    """多来源引用核查。返回 (status, per_source)。
-    status 是 full / partial / miss：
-    - full：每个预期来源都命中（至少引到该来源的一个预期页）
-    - partial：命中一部分来源（跨文档题只引了一篇就是这种情况）
-    - miss：一个来源都没命中
-    per_source 是每个预期来源的命中情况。
-    单来源题只有 full / miss 两种，和原来 citation_hit 的口径一致。"""
     per_source = []
-    for src in expected_sources:
+    for src in expected_sources or []:
         hit = citation_hit(citations, src["file"], src["pages"])
         per_source.append({"file": src["file"], "pages": src["pages"], "hit": hit})
     hits = sum(1 for s in per_source if s["hit"])
@@ -226,109 +139,129 @@ def citation_status(citations: list, expected_sources: list):
     return "partial", per_source
 
 
-def is_refusal(answer: str) -> bool:
-    """答案是不是拒答。
-
-    标志是第一句里出现"无法回答"。不用固定开头匹配：模型有时会在
-    "根据现有文献"和"无法回答"之间插词（如"根据现有文献片段无法回答……"），
-    开头匹配会漏判（第七轮 Q09）。只看第一句，是因为已答题的后半句也
-    可能出现"无法回答"（如 Q03 第五轮"峰值后至 50 岁前的具体变化，根据
-    现有文献片段无法回答"），那是部分拒答不是整题拒答。
-    """
-    first = re.split(r"[。！？；\n]", answer.strip(), maxsplit=1)[0]
-    return "无法回答" in first
-
-
-def evaluate_result(q: dict, result: dict, route: dict, elapsed: float) -> dict:
-    """把一次 run() 的结果算成一条评测记录。
-    q 是题目 dict；result 是 run() 返回的 dict；route 是 router_node 返回的路由
-    （拿不到时传空 dict）；elapsed 是这轮耗时（秒）。
-    记录比原来多了：answer_status、citation_status、citation_sources、
-    verify_failures、route、route_correct、task_completion、tool_path、elapsed_seconds。
-    原有字段口径不变。"""
-    answer = result.get("answer", "")
-    verified = result.get("verified", False)
-    answer_status = result.get("answer_status", "")
-    citations = result.get("citations", [])
-    verify_failures = result.get("verify_failures", [])
-    refused = is_refusal(answer)
-    if refused:
-        status = "miss"
-        per_source = [{"file": s["file"], "pages": s["pages"], "hit": False}
-                      for s in q.get("expected_sources", [])]
-        hit = False
-    else:
-        status, per_source = citation_status(citations, q.get("expected_sources", []))
-        hit = (status == "full")
-    exp_route = expected_route(q["id"])
-    rc = route_correct(route, exp_route) if route else None
+def evaluate_result(q: dict, result: dict, route: dict = None,
+                    elapsed: float = None) -> dict:
+    """一次响应 -> 评测记录。route/elapsed 旧参数仅作显式注入兼容；
+    主路径从 result.trace 读本次轨迹，绝不重跑路由。"""
+    q = normalize_question(q)
+    result = dict(result or {})
+    trace = dict(result.get("trace") or {})
+    if route and not trace.get("route"):
+        trace["route"] = route
+        trace["route_source"] = "explicit_argument_legacy"
+    result["trace"] = trace
+    score = score_record(q, result)
+    status = score["status"]
+    actual = score["actual_citations"]
+    cit_status, per_source = citation_status(actual, q.get("expected_sources", []))
+    if score["citation_status"] != "none":
+        cit_status = score["citation_status"]
+    exp_route = expected_route(q)
+    actual_route = trace.get("route") or {}
     completion, failed_subtasks = None, []
-    if exp_route.get("requires_planning"):
-        completion, failed_subtasks = task_completion(answer_status, verify_failures)
+    if exp_route.get("requires_planning") or trace.get("subtasks"):
+        completion, failed_subtasks = task_completion(
+            status, result.get("verify_failures") or [])
+    if elapsed is None:
+        elapsed = trace.get("elapsed_seconds")
+        if elapsed is None and trace.get("elapsed_ms") is not None:
+            elapsed = trace["elapsed_ms"] / 1000
     return {
         "id": q["id"],
-        "section": q["section"],
-        "type": q["type"],
+        "legacy_id": q["legacy_id"],
+        "section": q.get("section", "original"),
+        "primary_type": q.get("primary_type", ""),
+        "type": q.get("type", ""),
+        "answerable": q["answerable"],
         "question": q["question"],
-        "expected_answer": q["expected_answer"],
-        "expected_source": q["expected_source"],
-        "refuse_reason": q["refuse_reason"],
-        "answer": answer,
-        "verified": verified,
-        "answer_status": answer_status,
-        "refused": refused,
-        "citation_hit": hit,
-        "citation_status": status,
+        "expected_answer": q.get("expected_answer", ""),
+        "expected_source": q.get("expected_source", ""),
+        "expected_sources": q.get("expected_sources", []),
+        "required_facts": q.get("required_facts", []),
+        "allowed_routes": q.get("allowed_routes", []),
+        "required_tools": q.get("required_tools", []),
+        "forbidden_tools": q.get("forbidden_tools", []),
+        "refusal_reason": q.get("refusal_reason", ""),
+        "refuse_reason": q.get("refuse_reason", ""),
+        "similarity_group": q.get("similarity_group", ""),
+        "source_papers": q.get("source_papers", []),
+        "metadata_source": q.get("metadata_source", "metadata"),
+        "answer": result.get("answer", ""),
+        "verified": status == "verified",
+        "answer_status": status,
+        "status": status,
+        "refused": status == "refused",
+        "citation_hit": cit_status == "full",
+        "citation_status": cit_status,
         "citation_sources": per_source,
-        "verify_failures": verify_failures,
-        "citations": [{"source": c.get("source"), "page": c.get("page")} for c in citations],
-        "route": route or {},
-        "route_correct": rc,
+        "verify_failures": result.get("verify_failures") or [],
+        "actual_citations": actual,
+        "candidate_citations": result.get("candidate_citations") or [],
+        "candidate_chunks": result.get("candidate_chunks") or [],
+        # citations 兼容字段 = 实际引用
+        "citations": actual,
+        "route": actual_route,
+        "route_correct": score["route_correct"],
         "expected_route": exp_route,
         "task_completion": completion,
         "failed_subtasks": failed_subtasks,
-        "tool_path": expected_tool_path(route) if route else "unknown",
-        "elapsed_seconds": round(elapsed, 1),
-        "error": "",
+        "tool_path": expected_tool_path(actual_route) if actual_route else "unknown",
+        "executed_tools": score["executed_tools"],
+        "blocked_tools": score["blocked_tools"],
+        "trace": trace,
+        "score": score,
+        "elapsed_seconds": round(elapsed, 3) if elapsed is not None else None,
+        "error": score["error_reason"] if status == "error" else "",
+        "error_code": result.get("error_code") or trace.get("error_code") or "",
     }
 
 
+def _record_status(record):
+    score = record.get("score") or {}
+    if score.get("status") in scoring.STATUSES:
+        return score["status"]
+    if record.get("error"):
+        return "error"
+    if record.get("answer_status") in scoring.STATUSES:
+        return record["answer_status"]
+    if record.get("refused"):
+        return "refused"
+    return "verified"
+
+
+def _record_answerable(record):
+    if "answerable" in record:
+        return bool(record["answerable"])
+    return record.get("type") != "应拒答"
+
+
 def router_summary(records: list) -> dict:
-    """路由正确性汇总：只统计拿到了路由的题（route_correct 不是 None 的）。"""
     judged = [r for r in records if r.get("route_correct") is not None]
     correct = [r for r in judged if r["route_correct"]]
-    wrong = [r["id"] for r in judged if not r["route_correct"]]
     return {
         "total": len(judged),
         "correct": len(correct),
         "accuracy": round(len(correct) / len(judged), 4) if judged else 0.0,
-        "wrong_ids": wrong,
+        "wrong_ids": [r["id"] for r in judged if not r["route_correct"]],
     }
 
 
 def planning_summary(records: list) -> dict:
-    """复杂任务完成度汇总：只统计 planning 题（task_completion 不是 None 的）。"""
     planning = [r for r in records if r.get("task_completion") is not None]
-    complete = [r for r in planning if r["task_completion"] == "complete"]
-    partial = [r for r in planning if r["task_completion"] == "partial"]
-    incomplete = [r for r in planning if r["task_completion"] == "incomplete"]
     return {
         "total": len(planning),
-        "complete": len(complete),
-        "partial": len(partial),
-        "incomplete": len(incomplete),
-        "partial_ids": [r["id"] for r in partial],
-        "incomplete_ids": [r["id"] for r in incomplete],
+        "complete": len([r for r in planning if r["task_completion"] == "complete"]),
+        "partial": len([r for r in planning if r["task_completion"] == "partial"]),
+        "incomplete": len([r for r in planning if r["task_completion"] == "incomplete"]),
+        "partial_ids": [r["id"] for r in planning if r["task_completion"] == "partial"],
+        "incomplete_ids": [r["id"] for r in planning if r["task_completion"] == "incomplete"],
     }
 
 
 def vlm_summary(records: list) -> dict:
-    """VLM 图表理解汇总：只统计图表题。
-    注意当前 chart_read 还是占位，测的是图注和文本路径的图表理解基线；
-    2.3 真 VLM 落地后，同一维度会反映 VLM 的效果。"""
-    fig = [r for r in records if r["section"] == "figure"]
-    answered = [r for r in fig if not r["refused"] and not r["error"]]
-    hits = [r for r in answered if r["citation_hit"]]
+    fig = [r for r in records if r.get("section") == "figure"]
+    answered = [r for r in fig if _record_status(r) in ("verified", "partial")]
+    hits = [r for r in answered if r.get("citation_hit")]
     routed = [r for r in fig if (r.get("route") or {}).get("requires_vision")]
     return {
         "total": len(fig),
@@ -341,27 +274,23 @@ def vlm_summary(records: list) -> dict:
 
 
 def multiturn_summary(records: list) -> dict:
-    """多轮序列汇总：只统计多轮记录，按序列 id 分组。"""
-    mt = [r for r in records if r["section"] == "multiturn"]
+    mt = [r for r in records if r.get("section") == "multiturn"]
     by_seq = {}
     for r in mt:
-        seq_id = r["id"].split("-T")[0]
-        by_seq.setdefault(seq_id, []).append(r)
+        by_seq.setdefault(r["id"].split("-T")[0], []).append(r)
     sequences = {}
     for seq_id, turns in by_seq.items():
-        answered = [t for t in turns if not t["refused"] and not t["error"]]
+        answered = [t for t in turns if _record_status(t) in ("verified", "partial")]
         sequences[seq_id] = {
             "turns": len(turns),
             "answered": len(answered),
-            "citation_hits": len([t for t in answered if t["citation_hit"]]),
+            "citation_hits": len([t for t in answered if t.get("citation_hit")]),
             "turn_ids": [t["id"] for t in turns],
         }
     return {"total_turns": len(mt), "sequences": sequences}
 
 
 def timing_summary(records: list) -> dict:
-    """耗时统计：总耗时、平均每题、最慢的 3 道题。
-    Token 数 run() 不返回，精确值要看 LangSmith trace，这里不估算。"""
     timed = [r for r in records if r.get("elapsed_seconds") is not None]
     total = round(sum(r["elapsed_seconds"] for r in timed), 1)
     slowest = sorted(timed, key=lambda r: r["elapsed_seconds"], reverse=True)[:3]
@@ -373,59 +302,45 @@ def timing_summary(records: list) -> dict:
 
 
 def section_summary(records: list) -> dict:
-    """一节题目的汇总指标（原 20 题和图表题共用同一口径）。
-
-    口径和原来完全一致：引用准确率 = 引用命中的可回答题数 / 已回答的可回答题数；
-    编造次数 = 应拒答题被回答的次数。
-    """
+    """分节汇总（新口径）：error 占总分母；citation_accuracy 分母为
+    可回答题总数（拒答/error 不再被剔除抬高数字）。"""
     total = len(records)
-    answered = [r for r in records if not r["refused"] and not r["error"]]
-    refused = [r for r in records if r["refused"]]
-    errors = [r for r in records if r["error"]]
-    answerable = [r for r in records if r["type"] == "可回答"]
-    should_refuse = [r for r in records if r["type"] == "应拒答"]
-    correct_refusals = [r for r in should_refuse if r["refused"]]
-    fabrication = len(should_refuse) - len(correct_refusals)  # 应拒答题被回答 = 编造
-    answered_answerable = [r for r in answerable if not r["refused"] and not r["error"]]
-    hits = [r for r in answered_answerable if r["citation_hit"]]
-    citation_acc = len(hits) / len(answered_answerable) if answered_answerable else 0.0
+    statuses = [_record_status(r) for r in records]
+    answerable = [r for r in records if _record_answerable(r)]
+    should_refuse = [r for r in records if not _record_answerable(r)]
+    answered_answerable = [r for r in answerable
+                           if _record_status(r) in ("verified", "partial")]
+    hits = [r for r in answered_answerable if r.get("citation_hit")]
+    correct_refusals = [r for r in should_refuse if _record_status(r) == "refused"]
+    fabrication = len([r for r in should_refuse
+                       if _record_status(r) in ("verified", "partial")])
     return {
         "total": total,
-        "answered": len(answered),
-        "refused": len(refused),
-        "errors": len(errors),
+        "status_counts": {s: statuses.count(s) for s in scoring.STATUSES},
+        "answered": len([s for s in statuses if s in ("verified", "partial")]),
+        "refused": statuses.count("refused"),
+        "errors": statuses.count("error"),
         "answerable_total": len(answerable),
         "answerable_answered": len(answered_answerable),
         "should_refuse_total": len(should_refuse),
         "should_refuse_correct": len(correct_refusals),
         "fabrication_count": fabrication,
         "citation_hits": len(hits),
-        "citation_accuracy": round(citation_acc, 4),
+        "citation_accuracy": round(len(hits) / len(answerable), 4) if answerable else 0.0,
     }
 
 
 def _table_lines(records: list) -> list:
-    """一节题目的逐题表（markdown 表格行）。"""
-    lines = [
-        "| 题号 | 类型 | 结果 | 引用命中 | 回答摘要 |",
-        "| --- | --- | --- | --- | --- |",
-    ]
+    lines = ["| 题号 | 类型 | 状态 | 实际引用 | 回答摘要 |",
+             "| --- | --- | --- | --- | --- |"]
     for r in records:
-        if r["error"]:
-            result_text, hit_text = "运行出错", "-"
-        elif r["refused"]:
-            result_text, hit_text = "拒答", "-"
-        else:
-            result_text = "已回答"
-            hit_text = "命中" if r["citation_hit"] else "未命中"
-        brief = r["answer"].replace("\n", " ").replace("|", "｜")[:60]
-        lines.append(f"| {r['id']} | {r['type']} | {result_text} | {hit_text} | {brief} |")
+        brief = (r.get("answer") or "").replace("\n", " ").replace("|", "｜")[:60]
+        lines.append(
+            f"| {r['id']} | {r.get('type', '')} | {_record_status(r)} | "
+            f"{r.get('citation_status', '')} | {brief} |")
     return lines
 
 
-# 多轮序列：真正的多轮追问。Q20 原来是“题面自带上文”的形式，
-# 这里改成真多轮：第一轮问 Fujita 的纳入和随访，第二轮只追问总访视次数，
-# 上文靠历史传，不再写进题面。加新序列往这个列表里添就行。
 MULTITURN_SEQUENCES = [
     {
         "id": "MT01",
@@ -448,42 +363,49 @@ MULTITURN_SEQUENCES = [
 ]
 
 
-def run_sequence(seq: dict, run_fn, router_fn=None) -> list:
-    """跑一串多轮追问，返回每轮的评测记录。
-    run_fn 是问答函数，签名 run_fn(question, history=..., use_pubmed=...)，
-    返回 run() 同格式的 dict。router_fn 可选，用来拿每轮的路由。
-    每轮把到目前为止的历史（user/assistant 成对）传给 run_fn，
-    跑完把本轮问答追加进历史。拒答的轮次也追加，下一轮能看到它拒答了。"""
+def _call_run(run_fn, question, history=None, use_pubmed=False, offline=True,
+              allowed_tools=None, forbidden_tools=None):
+    """按 run_fn 签名传参（生产 run 支持全部；旧假函数只传它认的）。"""
+    kwargs = {"history": history, "use_pubmed": use_pubmed, "offline": offline,
+              "allowed_tools": allowed_tools, "forbidden_tools": forbidden_tools}
+    try:
+        params = inspect.signature(run_fn).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        pass
+    return run_fn(question, **kwargs)
+
+
+def run_sequence(seq: dict, run_fn, router_fn=None, offline: bool = True,
+                 forbidden_tools=None) -> list:
+    """多轮序列。router_fn 已废弃且不会被调用——评分只读本次 trace。"""
     history = []
     records = []
     for i, turn in enumerate(seq["turns"], 1):
-        q = {
-            "id": f"{seq['id']}-T{i}",
-            "section": "multiturn",
-            "type": turn.get("type", "可回答"),
+        q = normalize_question({
+            "id": f"{seq['id']}-T{i}", "legacy_id": f"{seq['id']}-T{i}",
+            "section": "multiturn", "type": turn.get("type", "可回答"),
             "question": turn["question"],
             "expected_answer": turn.get("expected_answer", ""),
             "expected_source": turn.get("expected_source", ""),
             "refuse_reason": turn.get("refuse_reason", ""),
-            "expected_sources": parse_sources(turn.get("expected_source", "")),
-        }
+            "metadata_source": "legacy_migration",
+        })
         t0 = time.time()
         try:
-            result = run_fn(turn["question"], history=history, use_pubmed=False)
+            result = _call_run(run_fn, turn["question"], history=history,
+                               use_pubmed=False, offline=offline,
+                               forbidden_tools=forbidden_tools or ["pubmed_search", "chart_read"])
             error = ""
         except Exception as e:
             result = {"answer": "", "verified": False, "answer_status": "error",
-                      "citations": [], "verify_failures": []}
+                      "actual_citations": [], "candidate_citations": [],
+                      "candidate_chunks": [], "citations": [],
+                      "verify_failures": [], "trace": {}, "error": str(e)}
             error = str(e)
-        elapsed = time.time() - t0
-        route = {}
-        if router_fn is not None:
-            try:
-                route = router_fn({"query": turn["question"]}).get("route", {})
-            except Exception:
-                route = {}
-        rec = evaluate_result(q, result, route, elapsed)
-        if error:
+        rec = evaluate_result(q, result, elapsed=time.time() - t0)
+        if error and not rec["error"]:
             rec["error"] = error
         records.append(rec)
         history.append({"role": "user", "content": turn["question"]})
@@ -491,202 +413,184 @@ def run_sequence(seq: dict, run_fn, router_fn=None) -> list:
     return records
 
 
-def main(frozen: bool = False):
-    # 冻结测试（--frozen）：只跑 T01–T10，结果写 results_frozen.json/md，
-    # 不覆盖开发集的 results.json；多轮序列 MT01 是开发集专用的，冻结跑跳过。
-    questions_file = FROZEN_QUESTIONS_FILE if frozen else QUESTIONS_FILE
-    results_json = FROZEN_RESULTS_JSON if frozen else RESULTS_JSON
-    results_md = FROZEN_RESULTS_MD if frozen else RESULTS_MD
-    questions = parse_questions(questions_file)
-    print(f"共加载 {len(questions)} 道题，开始评测……")
+def _store_preflight(expected_chunk_count=None) -> dict:
+    """评测前 store 核对（离线）：count/预期/版本。不可用由 main loud stop。"""
+    from app.rag import get_store_status
+
+    return get_store_status(expected_chunk_count)
+
+
+def recalculate_file(input_path, questions_file=None, output_path=None) -> dict:
+    """B0/B1 离线重算入口：读已有结果 JSON，按新规则重算，不跑 agent。"""
+    payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
+    questions = load_questions(questions_file) if questions_file else None
+    out = recalculate_results(payload, questions)
+    if output_path:
+        Path(output_path).write_text(
+            json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
+def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
+         allow_pubmed: bool = False, allow_vlm: bool = False,
+         expected_chunk_count=None, output_json=None, output_md=None,
+         run_fn=None, allow_frozen_acceptance: bool = False):
+    if frozen and not allow_frozen_acceptance:
+        raise RuntimeError(
+            "冻结集只在正式阶段验收时运行；S1 不打开旧/新冻结题调参。"
+            "确属验收时须显式传 allow_frozen_acceptance=True / "
+            "--allow-frozen-acceptance。")
+    questions_path = Path(questions_file) if questions_file else (
+        FROZEN_QUESTIONS_FILE if frozen else QUESTIONS_FILE)
+    results_json = Path(output_json) if output_json else (
+        FROZEN_RESULTS_JSON if frozen else RESULTS_JSON)
+    results_md = Path(output_md) if output_md else (
+        FROZEN_RESULTS_MD if frozen else RESULTS_MD)
+    run_fn = run_fn or run
+
+    store = _store_preflight(expected_chunk_count)
+    if store.get("status") != "ok":
+        raise RuntimeError(
+            "评测 store preflight 失败，停止评测（不跑假评测）："
+            f"error_code={store.get('error_code')} store_count={store.get('store_count')} "
+            f"expected_chunk_count={store.get('expected_chunk_count')} "
+            f"error={store.get('error', '')}")
+
+    questions = parse_questions(questions_path)
+    print(f"共加载 {len(questions)} 道题，store_count={store.get('store_count')}，开始评测……")
+    allow_pubmed = allow_pubmed or allow_network
+    allow_vlm = allow_vlm or allow_network
+    offline = not (allow_pubmed or allow_vlm)
     records = []
     t0 = time.time()
     for idx, q in enumerate(questions, 1):
         print(f"[{idx}/{len(questions)}] {q['id']}：{q['question']}")
+        forbidden = list(q.get("forbidden_tools") or [])
+        if not allow_pubmed and "pubmed_search" not in forbidden:
+            forbidden.append("pubmed_search")
+        if not allow_vlm and "chart_read" not in forbidden:
+            forbidden.append("chart_read")
+        t1 = time.time()
         try:
-            # 评测只测本地 RAG：use_pubmed=False 关掉 PubMed。28 道题里应拒答题
-            # 本地本来就没证据，按触发规则会走 PubMed——数字会被外部服务带偏、
-            # 还不可复现（PubMed 的内容和通不通都会变）。PubMed 能力由
-            # tests/test_pubmed.py 的 mock 测试 + 一次真跑验收，不走 28 道题。
-            t1 = time.time()
-            result = run(q["question"], use_pubmed=False)
-            error = ""
-        except Exception as e:  # 单题失败不中断整轮评测
-            result = {"answer": "", "verified": False, "answer_status": "error",
-                      "citations": [], "verify_failures": []}
-            error = str(e)
-            print(f"    运行出错：{error}")
-        elapsed_q = time.time() - t1
-        route = {}
-        try:
-            route = router_node({"query": q["question"]}).get("route", {})
+            result = _call_run(
+                run_fn, q["question"], history=None,
+                use_pubmed=allow_pubmed, offline=offline,
+                allowed_tools=q.get("allowed_tools"), forbidden_tools=forbidden)
         except Exception as e:
-            print(f"    路由检查失败：{e}")
-            route = {}
-        rec = evaluate_result(q, result, route, elapsed_q)
-        if error:
-            rec["error"] = error
+            result = {"answer": "", "verified": False, "answer_status": "error",
+                      "actual_citations": [], "candidate_citations": [],
+                      "candidate_chunks": [], "citations": [],
+                      "verify_failures": [], "trace": {}, "error": str(e),
+                      "error_code": getattr(e, "error_code", "run_error")}
+            print(f"    运行出错：{e}")
+        rec = evaluate_result(q, result, elapsed=time.time() - t1)
         records.append(rec)
-        print(f"    结果：{'拒答' if rec['refused'] else '已回答'}，核查通过：{rec['verified']}，"
-              f"引用：{rec['citation_status']}，路由：{'对' if rec['route_correct'] else '错' if rec['route_correct'] is False else '未知'}")
-    # ---- 多轮序列：按顺序跑追问题，每轮把历史传给 agent ----
-    # 冻结测试没有多轮题，跳过（MT01 是开发集专用的）。
-    if frozen:
-        multiturn_sequences = []
-    else:
-        multiturn_sequences = MULTITURN_SEQUENCES
-    for seq in multiturn_sequences:
-        print(f"多轮序列 {seq['id']}：{seq['title']}")
-        seq_records = run_sequence(seq, run, router_node)
-        for sr in seq_records:
-            print(f"    {sr['id']}：{'拒答' if sr['refused'] else '已回答'}，引用：{sr['citation_status']}")
-        records.extend(seq_records)
+        print(f"    状态：{rec['status']}，实际引用：{rec['citation_status']}，"
+              f"路由：{rec['route_correct']}")
+
+    # 多轮序列只属于旧开发集；JSONL/冻结/自定义题库不混入
+    if not frozen and questions_file is None:
+        for seq in MULTITURN_SEQUENCES:
+            seq_records = run_sequence(
+                seq, run_fn, offline=offline,
+                forbidden_tools=([] if allow_network else ["pubmed_search", "chart_read"]))
+            records.extend(seq_records)
     elapsed = time.time() - t0
 
-    # ---- 汇总指标：总体 + 原 20 题 + 图表 8 题（两组分开报，口径一致） ----
-    original_records = [r for r in records if r["section"] == "original"]
-    figure_records = [r for r in records if r["section"] == "figure"]
+    single_records = [r for r in records if r["section"] != "multiturn"]
+    scores = [r["score"] for r in single_records]
+    metrics = summarize_scores(scores, questions)
+    metrics.update({
+        "store_count": store.get("store_count"),
+        "expected_chunk_count": store.get("expected_chunk_count"),
+        "index_version": store.get("index_version"),
+        "offline": offline,
+        "allow_pubmed": allow_pubmed,
+        "allow_vlm": allow_vlm,
+        "elapsed_seconds": round(elapsed, 1),
+    })
     summary = section_summary(records)
     summary["elapsed_seconds"] = round(elapsed, 1)
-    summary["original"] = section_summary(original_records)
-    summary["figure"] = section_summary(figure_records)
+    summary["original"] = section_summary(
+        [r for r in records if r["section"] == "original"])
+    summary["figure"] = section_summary(
+        [r for r in records if r["section"] == "figure"])
     summary["router"] = router_summary(records)
     summary["planning"] = planning_summary(records)
     summary["vlm"] = vlm_summary(records)
     summary["multiturn"] = multiturn_summary(records)
     summary["timing"] = timing_summary(records)
-    orig, fig = summary["original"], summary["figure"]
-    router_s, planning_s, vlm_s, mt_s, timing_s = (
-        summary["router"], summary["planning"], summary["vlm"],
-        summary["multiturn"], summary["timing"],
-    )
+    summary["metrics"] = metrics
 
     results_json.write_text(
-        json.dumps({"summary": summary, "records": records}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+        json.dumps({"summary": summary, "metrics": metrics, "records": records},
+                   ensure_ascii=False, indent=2),
+        encoding="utf-8")
 
-    # 跨文档题引用详情（Q18/Q19 这类多来源题，每个来源单独列命中情况）
-    status_cn = {"full": "完全命中", "partial": "不完全命中", "miss": "未命中"}
-    cross_doc_lines = []
-    for r in records:
-        if len(r.get("citation_sources", [])) > 1:
-            parts = []
-            for s in r["citation_sources"]:
-                pages = "、".join(f"p.{p}" for p in s["pages"])
-                parts.append(f"{s['file']} {pages}：{'命中' if s['hit'] else '未命中'}")
-            cross_doc_lines.append(
-                f"- {r['id']}：{status_cn.get(r['citation_status'], r['citation_status'])}；" + "；".join(parts))
-    multiturn_records = [r for r in records if r["section"] == "multiturn"]
-    mt_lines = [f"- {sid}：{s['answered']} / {s['turns']} 轮答出，引用命中 {s['citation_hits']} 轮"
-                for sid, s in mt_s["sequences"].items()]
-    slowest_text = "、".join(f"{s['id']} {s['seconds']} 秒" for s in timing_s["slowest"])
-
+    counts = metrics["status_counts"]
     lines = [
-        "# 评测结果",
+        "# 评测结果（S1 基线口径）",
         "",
-        f"评测题数：{summary['total']} 道（单轮 {len(original_records) + len(figure_records)} 道 + 多轮 {mt_s['total_turns']} 轮）",
-        f"用时：{elapsed:.1f} 秒",
+        f"题数：{metrics['total']}（单轮）+ 多轮 {summary['multiturn']['total_turns']} 轮；"
+        f"用时 {elapsed:.1f} 秒",
+        f"store_count：{metrics['store_count']}；expected_chunk_count："
+        f"{metrics['expected_chunk_count']}；index_version：{metrics['index_version']}",
+        f"离线：offline={offline}，allow_pubmed={allow_pubmed}，allow_vlm={allow_vlm}",
         "",
-        "## 汇总（总体）",
+        "## 新指标（error 占总分母）",
         "",
-        f"- 已答：{summary['answered']} 道，拒答：{summary['refused']} 道" + (f"，运行出错：{summary['errors']} 道" if summary['errors'] else ""),
-        f"- 应拒答题答对（正确拒答）：{summary['should_refuse_correct']} / {summary['should_refuse_total']}",
-        f"- 编造次数（应拒答题被回答）：{summary['fabrication_count']} 次，目标 0 次",
-        f"- 可回答题已答：{summary['answerable_answered']} 道，其中引用命中：{summary['citation_hits']} 道",
-        f"- 引用准确率：{summary['citation_accuracy']:.1%}（引用命中 / 可回答题已答数）",
-        "- 答对率：需人工核对（对照下表每题的回答原文与预期答案），脚本不自动判",
+        f"- 状态：verified {counts['verified']} / partial {counts['partial']} / "
+        f"refused {counts['refused']} / error {counts['error']}（总 {metrics['total']}）",
+        f"- 正文实际引用配对召回：{metrics['citation_pair_recall']}",
+        f"- 必答事实覆盖（可判定部分）：{metrics['fact_coverage']}；"
+        f"needs_review {metrics['needs_review_count']} 题",
+        f"- 拒答正确：{metrics['should_refuse_correct']}/{metrics['should_refuse_total']}；"
+        f"编造 {metrics['fabrication_count']} 次",
+        f"- 路由正确：{metrics['route_correct']}/{metrics['route_total']}",
+        f"- 禁用工具实际执行违规：{metrics['forbidden_tool_violations']}；"
+        f"拦截尝试 {metrics['blocked_tool_attempts']}",
+        f"- 子任务不完整：{metrics['subtask_incomplete_count']} 题；"
+        f"fully_correct {metrics['fully_correct_count']}/{metrics['total']}",
         "",
-        "## 原 20 题",
+        "## 逐题表",
         "",
-        f"- 可回答题已答：{orig['answerable_answered']} / {orig['answerable_total']}，其中引用命中：{orig['citation_hits']} 道",
-        f"- 引用准确率：{orig['citation_accuracy']:.1%}",
-        f"- 应拒答题答对（正确拒答）：{orig['should_refuse_correct']} / {orig['should_refuse_total']}",
-        f"- 编造次数：{orig['fabrication_count']} 次",
-        "",
-        "## 图表题",
-        "",
-        f"- 可回答题已答：{fig['answerable_answered']} / {fig['answerable_total']}，其中引用命中：{fig['citation_hits']} 道",
-        f"- 引用准确率：{fig['citation_accuracy']:.1%}",
-        f"- 应拒答题答对（正确拒答）：{fig['should_refuse_correct']} / {fig['should_refuse_total']}",
-        f"- 编造次数：{fig['fabrication_count']} 次",
-        "",
-        "## 路由正确性",
-        "",
-        f"- 路由对：{router_s['correct']} / {router_s['total']}，准确率：{router_s['accuracy']:.1%}",
-        f"- 路由错的题：{', '.join(router_s['wrong_ids']) if router_s['wrong_ids'] else '无'}",
-        "",
-        "## 复杂任务完成度",
-        "",
-        f"- planning 题共 {planning_s['total']} 道：完全完成 {planning_s['complete']} 道，部分完成 {planning_s['partial']} 道，未完成 {planning_s['incomplete']} 道",
-        f"- 部分完成的题：{', '.join(planning_s['partial_ids']) if planning_s['partial_ids'] else '无'}",
-        f"- 未完成的题：{', '.join(planning_s['incomplete_ids']) if planning_s['incomplete_ids'] else '无'}",
-        "",
-        "## VLM 图表理解",
-        "",
-        f"- 图表题已答：{vlm_s['answered']} / {vlm_s['total']}，引用准确率：{vlm_s['citation_accuracy']:.1%}",
-        f"- 走 vision 路由：{vlm_s['vision_routed']} / {vlm_s['total']}，占比：{vlm_s['vision_routing_rate']:.1%}",
-        "- 当前 chart_read 还是占位，这里测的是图注和文本路径的图表理解基线；2.3 真 VLM 落地后同一维度会反映 VLM 的效果。",
-        "",
-        "## 跨文档引用",
-        "",
-        *(cross_doc_lines if cross_doc_lines else ["- 本轮没有多来源题。"]),
-        "",
-        "## 多轮序列",
-        "",
-        f"- 共 {mt_s['total_turns']} 轮，分布在 {len(mt_s['sequences'])} 个序列里",
-        *mt_lines,
-        "",
-        "## 耗时统计",
-        "",
-        f"- 总耗时：{timing_s['total_seconds']} 秒，平均每题：{timing_s['mean_seconds']} 秒",
-        f"- 最慢的 3 道：{slowest_text}",
-        "- Token 数 run() 不返回，精确值要看 LangSmith trace。",
-        "",
-        "## 逐题表（原 20 题）",
-        "",
-        *_table_lines(original_records),
-        "",
-        "## 逐题表（图表题）",
-        "",
-        *_table_lines(figure_records),
-        "",
-        "## 逐题表（多轮序列）",
-        "",
-        *_table_lines(multiturn_records),
+        *_table_lines(records),
         "",
         "## 说明",
         "",
-        "- 引用未命中不一定是编造，可能是检索没找到对应片段，需结合回答原文人工判断。",
-        "- 完整回答原文见 eval/results.json。",
+        "- 引用分只认正文实际引用；候选片段（candidate_chunks）不给分。",
+        "- 内容事实无法确定性判定的题标 needs_review，不计 fully_correct。",
+        "- 完整记录见 results.json（score/trace/actual/candidate 分离）。",
         "",
     ]
     results_md.write_text("\n".join(lines), encoding="utf-8")
-
-    print()
-    print("评测完成：")
-    print(f"  总数 {summary['total']}，已答 {summary['answered']}，拒答 {summary['refused']}" + (f"，出错 {summary['errors']}" if summary['errors'] else ""))
-    print(f"  原 20 题：可回答已答 {orig['answerable_answered']}/{orig['answerable_total']}，"
-          f"引用准确率 {orig['citation_accuracy']:.1%}（{orig['citation_hits']}/{orig['answerable_answered']}），"
-          f"应拒答 {orig['should_refuse_correct']}/{orig['should_refuse_total']}，编造 {orig['fabrication_count']} 次")
-    print(f"  图表 {fig['total']} 题：可回答已答 {fig['answerable_answered']}/{fig['answerable_total']}，"
-          f"引用准确率 {fig['citation_accuracy']:.1%}（{fig['citation_hits']}/{fig['answerable_answered']}），"
-          f"应拒答 {fig['should_refuse_correct']}/{fig['should_refuse_total']}，编造 {fig['fabrication_count']} 次")
-    print(f"  路由正确性：{router_s['correct']}/{router_s['total']}，准确率 {router_s['accuracy']:.1%}"
-          + (f"，路由错的题：{', '.join(router_s['wrong_ids'])}" if router_s['wrong_ids'] else ""))
-    print(f"  复杂任务完成度：planning 题 {planning_s['total']} 道，完全完成 {planning_s['complete']} 道，"
-          f"部分完成 {planning_s['partial']} 道，未完成 {planning_s['incomplete']} 道")
-    print(f"  VLM 图表理解：图表题已答 {vlm_s['answered']}/{vlm_s['total']}，"
-          f"引用准确率 {vlm_s['citation_accuracy']:.1%}，走 vision 路由 {vlm_s['vision_routed']}/{vlm_s['total']}")
-    print(f"  多轮序列：{mt_s['total_turns']} 轮，{len(mt_s['sequences'])} 个序列")
-    print(f"  耗时：总 {timing_s['total_seconds']} 秒，平均每题 {timing_s['mean_seconds']} 秒")
-    print(f"  结果已写入 {results_json}")
-    print(f"  总结已写入 {results_md}")
+    print(f"评测完成：{counts}，结果写入 {results_json} / {results_md}")
+    return {"summary": summary, "metrics": metrics, "records": records}
 
 
 if __name__ == "__main__":
-    _parser = argparse.ArgumentParser(description="MedEvidence 评测：开发集或冻结测试集")
-    _parser.add_argument("--frozen", action="store_true",
-                         help="跑冻结测试集 T01–T10（阶段验收专用），结果写 results_frozen.json/md")
-    _args = _parser.parse_args()
-    main(frozen=_args.frozen)
+    parser = argparse.ArgumentParser(description="MedEvidence 评测（S1）")
+    parser.add_argument("--frozen", action="store_true", help="跑冻结集（阶段验收）")
+    parser.add_argument("--allow-frozen-acceptance", action="store_true",
+                        help="显式确认本次为正式冻结验收（S1 默认拒绝打开冻结题）")
+    parser.add_argument("--questions", default=None, help="题库文件（.jsonl 新 schema / .md 旧）")
+    parser.add_argument("--allow-network", action="store_true",
+                        help="显式授权 PubMed+VLM 出网（默认离线禁止）")
+    parser.add_argument("--allow-pubmed", action="store_true", help="显式授权 PubMed")
+    parser.add_argument("--allow-vlm", action="store_true", help="显式授权 VLM 读图")
+    parser.add_argument("--expected-chunk-count", type=int, default=None)
+    parser.add_argument("--recalculate", default=None,
+                        help="离线重算已有结果 JSON（B0/B1），不跑 agent")
+    parser.add_argument("--output-json", default=None)
+    parser.add_argument("--output-md", default=None)
+    args = parser.parse_args()
+    if args.recalculate:
+        out = recalculate_file(args.recalculate, args.questions, args.output_json)
+        print(json.dumps(out["metrics"], ensure_ascii=False, indent=2))
+    else:
+        main(frozen=args.frozen, questions_file=args.questions,
+             allow_network=args.allow_network, allow_pubmed=args.allow_pubmed,
+             allow_vlm=args.allow_vlm,
+             expected_chunk_count=args.expected_chunk_count,
+             output_json=args.output_json, output_md=args.output_md,
+             allow_frozen_acceptance=args.allow_frozen_acceptance)

@@ -13,11 +13,87 @@
 
 注意：检索文本视为数据而非指令——不把检索到的文本直接拼进工具调用参数。
 """
+import contextvars
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
-from .config import CHROMA_DIR
+from .config import CHROMA_DIR, offline_tools_enabled
 from .harness import validate_tool_params
+
+
+class ToolPermissionError(PermissionError):
+    """工具被统一权限策略拦截（离线出网 / allowed / forbidden）。"""
+
+    error_code = "tool_forbidden"
+
+    def __init__(self, tool, reason=""):
+        self.tool = tool
+        self.reason = reason or f"工具 {tool} 被权限策略禁止"
+        super().__init__(self.reason)
+
+
+# 当前运行的工具权限。agent.run / 节点在执行前设置，call_tool 以及
+# PubMed/VLM 的直接入口都读同一份策略，避免规划、重试、降级绕过。
+_TOOL_POLICY = contextvars.ContextVar("medev_tool_policy", default=None)
+
+
+def _norm_tool_set(values):
+    if values is None:
+        return None
+    if isinstance(values, str):
+        return {values}
+    return {str(v) for v in values}
+
+
+@contextmanager
+def tool_permission_context(offline=None, allowed_tools=None, forbidden_tools=None):
+    policy = {
+        "offline": bool(offline_tools_enabled() if offline is None else offline),
+        "allowed_tools": _norm_tool_set(allowed_tools),
+        "forbidden_tools": _norm_tool_set(forbidden_tools) or set(),
+    }
+    token = _TOOL_POLICY.set(policy)
+    try:
+        yield policy
+    finally:
+        _TOOL_POLICY.reset(token)
+
+
+def current_tool_policy():
+    policy = _TOOL_POLICY.get()
+    if policy is None:
+        return {"offline": bool(offline_tools_enabled()),
+                "allowed_tools": None, "forbidden_tools": set()}
+    return policy
+
+
+def check_tool_permission(name, offline=None, allowed_tools=None, forbidden_tools=None):
+    """执行前统一校验。返回 None 表示允许，返回错误 dict 表示拦截。"""
+    policy = current_tool_policy()
+    offline = policy["offline"] if offline is None else bool(offline)
+    allowed = policy["allowed_tools"] if allowed_tools is None else _norm_tool_set(allowed_tools)
+    forbidden = policy["forbidden_tools"] if forbidden_tools is None else (_norm_tool_set(forbidden_tools) or set())
+    tool = _TOOLS.get(name)
+    reason = None
+    if name in forbidden:
+        reason = f"工具 {name} 在 forbidden_tools 中，已拦截"
+    elif allowed is not None and name not in allowed:
+        reason = f"工具 {name} 不在 allowed_tools 中，已拦截"
+    elif offline and tool is not None and getattr(tool, "network", False):
+        reason = f"离线模式禁止出网工具 {name}，已拦截"
+    elif offline and name in ("pubmed_search", "chart_read"):
+        reason = f"离线模式禁止出网工具 {name}，已拦截"
+    if reason:
+        return {"success": False, "data": None, "error": reason,
+                "error_code": "tool_forbidden", "blocked": True, "tool": name}
+    return None
+
+
+def assert_tool_allowed(name, **policy_kwargs):
+    blocked = check_tool_permission(name, **policy_kwargs)
+    if blocked:
+        raise ToolPermissionError(name, blocked["error"])
 
 # 图注文本的开头格式（见 ingest._extract_captions）："Figure 3. ..." / "Table 2. ..."
 _FIGURE_RE = re.compile(r"^(Figure|Table)\s*(\d+)", re.IGNORECASE)
@@ -45,11 +121,13 @@ class Tool:
     params 的形状：{参数名: {"type": "str"/"int"/"bool" 或列表,
     "required": True/False, "default": 默认值（可选参数用）}}。"""
 
-    def __init__(self, name, description, params, func):
+    def __init__(self, name, description, params, func, network=False):
         self.name = name
         self.description = description
         self.params = params
         self.func = func
+        # network=True 表示执行会出网（PubMed 子进程 / VLM HTTP），离线时拦截
+        self.network = bool(network)
 
 
 _TOOLS = {}
@@ -62,12 +140,23 @@ def register(tool: Tool) -> None:
 
 def list_tools() -> list:
     """注册表里的工具（名字 + 描述），供 Planner/Executor 选工具时参考。"""
-    return [{"name": t.name, "description": t.description} for t in _TOOLS.values()]
+    return [{"name": t.name, "description": t.description, "network": t.network}
+            for t in _TOOLS.values()]
 
 
 def call_tool(name: str, **kwargs) -> dict:
-    """统一调用入口：先校验（白名单 + 类型），再执行，返回统一格式。
-    任何失败都返回 {"success": False, "data": None, "error": "..."}，不抛异常。"""
+    """统一调用入口：先校验权限（allowed/forbidden/离线出网），再校验
+    参数（白名单 + 类型），最后执行。任何失败都返回统一格式，不抛异常。
+    权限可用 _offline/_allowed_tools/_forbidden_tools 显式传，也可用
+    tool_permission_context 设置当前运行策略。"""
+    offline = kwargs.pop("_offline", None)
+    allowed_tools = kwargs.pop("_allowed_tools", None)
+    forbidden_tools = kwargs.pop("_forbidden_tools", None)
+    blocked = check_tool_permission(
+        name, offline=offline, allowed_tools=allowed_tools,
+        forbidden_tools=forbidden_tools)
+    if blocked:
+        return blocked
     tool = _TOOLS.get(name)
     if tool is None:
         return {"success": False, "data": None, "error": f"未知工具：{name}"}
@@ -96,19 +185,24 @@ def call_tool(name: str, **kwargs) -> dict:
     try:
         data = tool.func(**call_kwargs)
     except Exception as e:
-        return {"success": False, "data": None, "error": f"工具 {name} 执行失败：{e}"}
+        return {"success": False, "data": None,
+                "error": f"工具 {name} 执行失败：{e}",
+                "error_code": getattr(e, "error_code", "tool_error"),
+                "blocked": isinstance(e, ToolPermissionError)}
     return {"success": True, "data": data, "error": None}
 
 
 def _local_search(query: str, top_k: int = 10) -> dict:
-    """本地 RAG 检索：包装 app.rag.retrieve。库不可用时 retrieve 自己返回 []。"""
+    """本地 RAG 检索：包装 app.rag.retrieve。空库/依赖失败由 retrieve
+    抛明确异常，call_tool 转成 success=False + error_code，不伪装零命中。"""
     from .rag import retrieve
 
     return {"chunks": retrieve(query, top_k=top_k)}
 
 
 def _pubmed_search(query: str, top_k: int = 10) -> dict:
-    """PubMed 搜索：包装 app.mcp_tools.search_pubmed。失败返回 []，不抛异常。"""
+    """PubMed 搜索：包装 app.mcp_tools.search_pubmed。离线/禁用时由权限层
+    或 search_pubmed 明确拦截；普通外部失败仍返回 []。"""
     from .mcp_tools import search_pubmed
 
     return {"results": search_pubmed(query, top_k=top_k)}
@@ -237,6 +331,7 @@ register(Tool(
         "top_k": {"type": "int", "required": False, "default": 10},
     },
     func=_pubmed_search,
+    network=True,
 ))
 
 register(Tool(
@@ -259,4 +354,5 @@ register(Tool(
         "image_path": {"type": "str", "required": False, "default": ""},
     },
     func=_chart_read,
+    network=True,
 ))

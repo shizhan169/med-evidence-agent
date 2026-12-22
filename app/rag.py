@@ -16,7 +16,7 @@ CentileBrain、123,984 等）。BM25 是标准算法（词频 + 逆文档频率�
 import logging
 import re
 
-from .config import CHROMA_DIR, EMBED_MODEL, RERANKER_MODEL
+from .config import CHROMA_DIR, EMBED_MODEL, EXPECTED_CHUNK_COUNT, INDEX_VERSION, RERANKER_MODEL, get_api_key
 from .prompts import load_prompt
 
 
@@ -40,6 +40,23 @@ logging.getLogger("chromadb.telemetry.product.posthog").addFilter(
 ANSWERER_TEMPLATE = load_prompt("answerer", "v1")
 
 COLLECTION = "medevidence"
+
+
+class RetrievalError(RuntimeError):
+    """检索故障基类。空库/依赖失败不是零命中，调用方必须按 error 处理。"""
+
+    error_code = "retrieval_error"
+    status = "error"
+
+
+class EmptyStoreError(RetrievalError):
+    error_code = "empty_store"
+    status = "empty_store"
+
+
+class RetrievalDependencyError(RetrievalError):
+    error_code = "retrieval_dependency_error"
+    status = "dependency_error"
 
 # 重排：混合检索先拿一个更大的候选池（向量 15 + BM25 15），cross-encoder
 # 再按问题相关性打分，取前 5 给回答员。候选池必须比 5+5 大——重排只能给
@@ -209,15 +226,14 @@ def _get_bm25_index(collection):
     """
     try:
         count = collection.count()
-    except Exception:
-        count = -1
+    except Exception as e:
+        raise RetrievalDependencyError(f"读取向量库计数失败：{e}") from e
     if _BM25_CACHE["index"] is not None and _BM25_CACHE["count"] == count:
         return _BM25_CACHE["index"], _BM25_CACHE["chunks"]
     try:
         data = collection.get(include=["documents", "metadatas"])
     except Exception as e:
-        print(f"[bm25] 取全库片段失败：{e}")
-        return None, []
+        raise RetrievalDependencyError(f"BM25 取全库片段失败：{e}") from e
     docs = data.get("documents") or []
     metas = data.get("metadatas") or []
     ids = data.get("ids") or []
@@ -273,8 +289,7 @@ def _keyword_chunks(collection, tokens: list, limit: int = 5, exclude_ids=None, 
     try:
         all_data = collection.get(include=["documents", "metadatas"])
     except Exception as e:
-        print(f"[keyword] 取全库片段失败：{e}")
-        return []
+        raise RetrievalDependencyError(f"关键词检索取全库片段失败：{e}") from e
     docs = all_data.get("documents") or []
     metas = all_data.get("metadatas") or []
     ids = all_data.get("ids") or []
@@ -482,8 +497,7 @@ def _vector_chunks(collection, query: str, limit: int, where: dict = None) -> li
             for doc, meta, cid in zip(docs, metas, ids)
         ]
     except Exception as e:
-        print(f"[retrieve] 查询失败：{e}")
-        return []
+        raise RetrievalDependencyError(f"向量查询失败：{e}") from e
 
 
 def _rrf_fuse(ranked_lists: list, k: int = RRF_K, top_k: int = 10) -> list:
@@ -596,16 +610,13 @@ def _named_papers(query: str, sources: list) -> list:
 def _distinct_sources(collection) -> list:
     """库里所有源文件名（去重、排序）。
     BM25 缓存里已有全库片段，直接用它；BM25 不可用时退回 collection.get。"""
-    try:
-        _, chunks = _get_bm25_index(collection)
-    except Exception:
-        chunks = []
+    _, chunks = _get_bm25_index(collection)
     if chunks:
         return sorted({c.get("source", "") for c in chunks if c.get("source")})
     try:
         data = collection.get(include=["metadatas"])
-    except Exception:
-        return []
+    except Exception as e:
+        raise RetrievalDependencyError(f"读取库内来源列表失败：{e}") from e
     return sorted({
         (m or {}).get("source", "")
         for m in (data.get("metadatas") or [])
@@ -664,63 +675,169 @@ def _retrieve_per_paper(collection, vector_query: str, tokens: list, named: list
     return all_chunks
 
 
-def retrieve(query: str, top_k: int = 10, llm_call=None):
-    """混合检索：Query 改写（调用方在 _build_retrieval_query 里做）→
-    向量 + BM25 各取一个候选池 → RRF 融合 → (重排) → 组装去重 → 返回。
+def _store_count(collection):
+    """读 store count。假集合没有 count 时返回 None（兼容单测替身）；
+    真集合 count() 抛错是依赖故障，不能当空库/零命中。"""
+    count_fn = getattr(collection, "count", None)
+    if count_fn is None:
+        return None
+    try:
+        return int(count_fn())
+    except Exception as e:
+        raise RetrievalDependencyError(f"读取向量库计数失败：{e}") from e
 
-    向量用英文检索词：中文问题先翻成英文再查（跨语言向量检索弱，Q09 的
-    教训）；BM25 用原问题的 token（论文名、数字、图号都在原问题里）。
-    翻译失败时用原问题查向量，不抛异常。llm_call 是调用方传进来的 LLM
-    （retriever_node 传 _call_llm）；不传时不翻译，只用原问题检索。
-    库为空返回 []，走拒答分支；不要编造片段。
 
-    多篇点名时按篇取（2026-11-28，B 方案）：问题里点了 2 篇以上论文时，
-    每篇各取一份证据再合并，防止同时提到多篇的综述把各篇原文挤出前 10
-    （五篇对比表就是这么被综述淹掉的）。只点一篇或没点名时走原有逻辑。
+def _open_existing_collection():
+    """只打开已有集合做就绪检查，不加载 embedding、不创建空集合掩盖故障。"""
+    import chromadb
+    from chromadb.config import Settings
 
-    3.4 检索层输入校验：query 必须是非空字符串（非字符串、空串、
-    全空白时返回 []）；query 超 2000 字符时截断到 2000 字符再检索，
-    不直接拒绝；top_k 不是整数时用默认 10，超出 1~50 时 clamp 到范围。
-    校验只收敛输入不断检索——非法输入不该让一次问答崩掉。
+    client = chromadb.PersistentClient(
+        path=CHROMA_DIR, settings=Settings(anonymized_telemetry=False))
+    return client.get_collection(COLLECTION)
 
-    重排器保持关闭：_get_reranker() 返回 None 时不重排（生产现状，
-    RERANKER_MODEL 指向不存在的路径）；万一哪天模型可用了，仍按老路
-    对 RRF 融合后的池子重排取前 5。"""
-    # 3.4 入口校验（与 harness 的 _PARAM_LIMITS 对齐）：先拦非法输入，
-    # 再碰 Chroma——非法 query 连库都不该查。
+
+def get_store_status(expected_chunk_count=None, collection=None) -> dict:
+    """离线就绪检查：已配置依赖 + 索引计数/版本，不做真实外部调用。
+
+    status=ok 才可跑评测/答题；空库、计数不一致、依赖未配置、集合打不开
+    都返回 status=error + 明确 error_code。expected 未传时用配置
+    EXPECTED_CHUNK_COUNT；仍未配置时只要求非空，并如实记录 expected=None。
+    """
+    expected = EXPECTED_CHUNK_COUNT if expected_chunk_count is None else expected_chunk_count
+    dependencies = {
+        "llm_api_key_configured": bool(get_api_key()),
+        "embed_model": EMBED_MODEL,
+        "chroma_dir": CHROMA_DIR,
+    }
+    base = {"status": "error", "error_code": None, "store_count": None,
+            "expected_chunk_count": expected, "index_version": INDEX_VERSION or None,
+            "collection": COLLECTION, "dependencies": dependencies}
+    if not dependencies["llm_api_key_configured"]:
+        return {**base, "error_code": "dependency_not_configured",
+                "error": "LLM API key 未配置"}
+    # 本地 embedding 模型路径已配置但不存在 = 依赖未就绪（不联网下载）
+    if EMBED_MODEL.startswith(("./", "../", "/")):
+        from pathlib import Path as _Path
+
+        if not _Path(EMBED_MODEL).exists():
+            return {**base, "error_code": "dependency_not_configured",
+                    "error": f"embedding 模型路径不存在：{EMBED_MODEL}"}
+    try:
+        coll = collection if collection is not None else _open_existing_collection()
+        count = _store_count(coll)
+        metadata = getattr(coll, "metadata", None) or {}
+        if isinstance(metadata, dict):
+            base["index_version"] = (metadata.get("index_version")
+                                     or metadata.get("version")
+                                     or base["index_version"])
+    except Exception as e:
+        code = getattr(e, "error_code", "retrieval_dependency_error")
+        return {**base, "error_code": code, "error": str(e)}
+    base["store_count"] = count
+    if count is None:
+        return {**base, "error_code": "retrieval_dependency_error",
+                "error": "无法读取向量库计数"}
+    if count == 0:
+        return {**base, "error_code": "empty_store", "error": "向量库为空"}
+    if expected is not None and int(expected) != count:
+        return {**base, "error_code": "store_count_mismatch",
+                "error": f"store count {count} 与预期 chunk count {expected} 不一致"}
+    if INDEX_VERSION and base["index_version"] != INDEX_VERSION:
+        return {**base, "error_code": "index_version_mismatch",
+                "error": f"索引版本 {base['index_version']} 与配置 {INDEX_VERSION} 不一致"}
+    return {**base, "status": "ok", "error_code": None, "error": ""}
+
+
+# 兼容别名：ready 检查与评测 preflight 共用同一口径
+readiness_status = get_store_status
+store_status = get_store_status
+
+
+def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
+    """混合检索并返回明确状态。
+
+    status: ok（有命中）/ zero_hit（库非空但没命中）/ degraded（一路失败、
+    另一路可用）/ empty_store / dependency_error / invalid_input。
+    空库与依赖失败同时抛 EmptyStoreError / RetrievalDependencyError，
+    避免调用方把故障当零命中拒答；需要状态字典的调用方捕获异常后读
+    error_code/status。单路（向量或 BM25）失败但另一路成功时降级返回，
+    degradations 里记录原因。
+    """
     if not isinstance(query, str) or not query.strip():
-        return []
+        return {"status": "invalid_input", "chunks": [], "store_count": None,
+                "degradations": []}
     if len(query) > MAX_QUERY_CHARS:
         query = query[:MAX_QUERY_CHARS]
-    if not isinstance(top_k, int):
+    if not isinstance(top_k, int) or isinstance(top_k, bool):
         top_k = DEFAULT_TOP_K
     else:
         top_k = max(MIN_TOP_K, min(MAX_TOP_K, top_k))
     try:
         collection = get_collection()
     except Exception as e:
-        print(f"[retrieve] Chroma 不可用：{e}")
-        return []
-    # 多篇点名时按篇取：每篇各取一份证据，防止综述挤掉原文。
-    # 单篇或没点名时走原有逻辑，行为不变。
-    named = _named_papers(query, _distinct_sources(collection))
-    # 已按文件过滤时，两路都用维度内容排名，避免作者和年份把参考文献推到前面。
+        raise RetrievalDependencyError(f"Chroma 不可用：{e}") from e
+    store_count = _store_count(collection)
+    if store_count == 0:
+        raise EmptyStoreError("向量库为空（store count=0），不能把空库当零命中拒答")
+
+    degradations = []
+    try:
+        named = _named_papers(query, _distinct_sources(collection))
+    except RetrievalError as e:
+        named = []
+        degradations.append({"kind": "source_list_unavailable", "error": str(e),
+                             "error_code": e.error_code})
     content_query = _comparison_content_query(query, named) if len(named) >= 2 else ""
     vector_query = content_query or translate_query_to_english(query, llm_call=llm_call)
     tokens = _query_tokens(content_query or query)
     use_rerank = _get_reranker() is not None
+
     if len(named) >= 2:
-        fused = _retrieve_per_paper(collection, vector_query, tokens, named, top_k)
+        try:
+            fused = _retrieve_per_paper(collection, vector_query, tokens, named, top_k)
+        except RetrievalError:
+            raise
+        except Exception as e:
+            raise RetrievalDependencyError(f"按篇检索失败：{e}") from e
     else:
-        # 每路先取一个候选池（15+15），RRF 融合后再取 top_k；
-        # 两路独立排名（BM25 不再跳过向量已召回的），同一片段在两路都出现时 RRF 分数相加。
-        vector_chunks = _vector_chunks(collection, vector_query, limit=RRF_POOL_PER_SIDE)
-        keyword_chunks = _keyword_chunks(collection, tokens, limit=RRF_POOL_PER_SIDE)
+        vector_chunks, keyword_chunks = [], []
+        failures = []
+        try:
+            vector_chunks = _vector_chunks(collection, vector_query, limit=RRF_POOL_PER_SIDE)
+        except RetrievalError as e:
+            failures.append(e)
+            degradations.append({"kind": "vector_retrieval_failed", "error": str(e),
+                                 "error_code": e.error_code})
+        try:
+            keyword_chunks = _keyword_chunks(collection, tokens, limit=RRF_POOL_PER_SIDE)
+        except RetrievalError as e:
+            failures.append(e)
+            degradations.append({"kind": "keyword_retrieval_failed", "error": str(e),
+                                 "error_code": e.error_code})
+        if len(failures) == 2:
+            raise RetrievalDependencyError(
+                "向量与关键词检索均失败：" + "；".join(str(e) for e in failures))
         fuse_k = RERANK_POOL_PER_SIDE if use_rerank else top_k
         fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=fuse_k)
     if use_rerank:
-        return _drop_ids(_assemble_context(_rerank(query, fused)))
-    return _drop_ids(_assemble_context(fused))
+        chunks = _drop_ids(_assemble_context(_rerank(query, fused)))
+    else:
+        chunks = _drop_ids(_assemble_context(fused))
+    status = "degraded" if degradations else ("ok" if chunks else "zero_hit")
+    return {"status": status, "chunks": chunks, "store_count": store_count,
+            "degradations": degradations}
+
+
+def retrieve(query: str, top_k: int = 10, llm_call=None):
+    """混合检索：向量 + BM25 各取候选池 → RRF 融合 → (重排) → 组装。
+
+    故障语义（S1.2）：库非空但零命中返回 []（真无证据，可拒答）；
+    空库抛 EmptyStoreError、依赖失败抛 RetrievalDependencyError，
+    不再伪装成 []。非法输入仍返回 []（入口校验，不断问答）。
+    多篇点名按篇取、中文问题翻英文查向量、重排器默认关闭等旧行为不变。
+    """
+    return retrieve_with_status(query, top_k=top_k, llm_call=llm_call)["chunks"]
 
 
 def build_prompt(query: str, chunks: list, history: list = None) -> str:

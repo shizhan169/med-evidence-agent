@@ -2,7 +2,7 @@
 跑法（仓库根目录，先激活环境）：
     pytest tests/test_eval_auto.py -v
 
-思路：只测对比和判定的纯函数（compare_records / stop_rule_verdict /
+思路：只测对比和判定的纯函数（compare_records / baseline_verdict /
 build_compare_markdown），用合成的两轮数据；真的跑评测要等用户本地
 跑 python eval/run_eval_auto.py。
 """
@@ -83,29 +83,41 @@ def test_compare_new_question_listed_as_improvement():
     assert [r["id"] for r in comp["improvements"]] == ["Q99"]
 
 
-def test_stop_rule_passes():
-    passed, reasons = run_eval_auto.stop_rule_verdict(_summary(answered=13), [])
+def _metrics(errors=0, fabrications=0, violations=0, total=20):
+    counts = {"verified": total - errors, "partial": 0, "refused": 0,
+              "error": errors}
+    return {"metrics": {"total": total, "status_counts": counts,
+                        "fabrication_count": fabrications,
+                        "forbidden_tool_violations": violations,
+                        "needs_review_count": 0}}
+
+
+def test_baseline_passes():
+    # S1.4：旧 12/15 停表规则已移除，改新指标基线门槛
+    passed, reasons = run_eval_auto.baseline_verdict(_metrics(), [])
     assert passed is True and reasons == []
+    assert not hasattr(run_eval_auto, "STOP_MIN_ANSWERED")
 
 
-def test_stop_rule_fails_when_too_few_answered():
-    passed, reasons = run_eval_auto.stop_rule_verdict(_summary(answered=11), [])
+def test_baseline_fails_on_error():
+    passed, reasons = run_eval_auto.baseline_verdict(_metrics(errors=2), [])
     assert passed is False
-    assert "11/15" in reasons[0] and "低于 12" in reasons[0]
+    assert "error 2" in reasons[0]
 
 
-def test_stop_rule_fails_on_original_regression():
-    regressions = [{"id": "Q05", "section": "original", "description": "Q05：上轮答出，这轮拒答"}]
-    passed, reasons = run_eval_auto.stop_rule_verdict(_summary(answered=13), regressions)
+def test_baseline_fails_on_regression():
+    regressions = [{"id": "Q05", "section": "original",
+                    "description": "Q05：上轮答出，这轮拒答"}]
+    passed, reasons = run_eval_auto.baseline_verdict(_metrics(), regressions)
     assert passed is False
     assert "Q05" in reasons[0]
 
 
-def test_stop_rule_figure_only_regression_does_not_fail():
-    # 图表题的退步只列出来、不单独判不通过（图表题还在基线阶段）
-    regressions = [{"id": "F02", "section": "figure", "description": "F02：上轮答出，这轮拒答"}]
-    passed, reasons = run_eval_auto.stop_rule_verdict(_summary(answered=13), regressions)
-    assert passed is True and reasons == []
+def test_baseline_missing_metrics_not_passed_by_old_rule():
+    # 旧 summary 没有新指标：明确报缺失，不用旧口径冒充通过
+    passed, reasons = run_eval_auto.baseline_verdict(_summary(answered=13), [])
+    assert passed is False
+    assert "缺少 S1 新指标" in reasons[0]
 
 
 def test_build_compare_markdown():
@@ -113,7 +125,7 @@ def test_build_compare_markdown():
     new = _summary(answered=12, acc=0.916)
     comp = {"regressions": [{"id": "Q05", "section": "original", "description": "Q05：上轮答出，这轮拒答"}],
             "improvements": [{"id": "Q08", "section": "original", "description": "Q08：上轮拒答，这轮答出"}]}
-    passed, reasons = run_eval_auto.stop_rule_verdict(new, comp["regressions"])
+    passed, reasons = run_eval_auto.baseline_verdict(_metrics(), comp["regressions"])
     md = run_eval_auto.build_compare_markdown(prev, new, comp, passed, reasons)
     assert "## 结论：不通过" in md
     assert "Q05：上轮答出，这轮拒答" in md

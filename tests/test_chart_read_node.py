@@ -103,7 +103,9 @@ def test_chart_read_node_no_figure_fallback(monkeypatch):
     monkeypatch.setattr("app.rag.retrieve", lambda q, top_k=10, llm_call=None: fake_chunks)
     out = agent.chart_read_node(_base_state("Bethlehem 2022 的脑图谱研究共汇集了多少 MRI 扫描？"))
     assert out["chunks"] == fake_chunks
-    assert out["tool_calls"] == []
+    # S1.3：降级检索也记进轨迹（local_search），不再是空 tool_calls
+    assert [tc["tool"] for tc in out["tool_calls"]] == ["local_search"]
+    assert out["degradations"]
 
 
 def test_route_after_router_vision():

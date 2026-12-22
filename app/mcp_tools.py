@@ -179,7 +179,12 @@ def search_pubmed(query: str, top_k: int = PUBMED_TOP_K, sort: str = "relevance"
     """同步入口：搜 PubMed，返回文章列表 [{pmid, title, authors, journal,
     year, abstract}]，最多 top_k 篇。PubMed 关了、服务端起不来、NCBI 调不通、
     超时、没搜到——一律返回 []，绝不抛异常（调用方按本地-only/拒答走）。
-    sort：relevance（默认）或 pub_date（问“最新文献”时用，最新在前）。"""
+    sort：relevance（默认）或 pub_date（问“最新文献”时用，最新在前）。
+    离线/权限拦截时抛 ToolPermissionError（明确故障，不伪装零命中）；
+    MCP_PUBMED_ENABLED=false 的旧兼容行为仍返回 []。"""
+    from .tools import assert_tool_allowed
+
+    assert_tool_allowed("pubmed_search")
     if not MCP_PUBMED_ENABLED:
         return []
     if not (query or "").strip():

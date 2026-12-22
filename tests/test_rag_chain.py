@@ -255,10 +255,12 @@ def test_retrieve_reranks_fused_pool(monkeypatch):
 
 
 def test_retrieve_empty_collection(monkeypatch):
+    # S1.2：依赖失败抛明确异常，不再伪装成零命中 []
     monkeypatch.setattr(
         rag, "get_collection",
         lambda: (_ for _ in ()).throw(RuntimeError("no chroma")))
-    assert rag.retrieve("anything") == []
+    with pytest.raises(rag.RetrievalDependencyError):
+        rag.retrieve("anything")
 
 
 # ---------- 屏蔽 ChromaDB 遥测报错（2026-11-28） ----------

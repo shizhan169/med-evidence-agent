@@ -166,7 +166,8 @@ def _simple_route():
 
 def test_evaluate_result_answered_and_cited():
     q = _q()
-    r = _result("共汇集 123,984 次 MRI 扫描。",
+    # S1.4：引用分只认正文实际引用，候选列表不给分——答案须带正文引用
+    r = _result("共汇集 123,984 次 MRI 扫描 [来源：2022-bethlehem-brain-charts.pdf p.1]。",
                 cits=_cits(("2022-bethlehem-brain-charts.pdf", 1)))
     rec = evaluate_result(q, r, _simple_route(), 1.5)
     assert rec["refused"] is False
@@ -191,7 +192,8 @@ def test_evaluate_result_q18_partial_not_hit():
     # Q18 只引 Pomponio 时，citation_hit 必须是 False(不完全命中不算命中)
     qs = {q["id"]: q for q in parse_questions(QUESTIONS_FILE)}
     q18 = qs["Q18"]
-    r = _result("Fortin 用 ComBat，Pomponio 用 ComBat-GAM。",
+    r = _result("Fortin 用 ComBat，Pomponio 用 ComBat-GAM "
+                "[来源：2020-pomponio-harmonization-mri-datasets.pdf p.2]。",
                 cits=_cits(("2020-pomponio-harmonization-mri-datasets.pdf", 2)))
     rec = evaluate_result(q18, r, _simple_route(), 2.0)
     assert rec["refused"] is False
@@ -343,7 +345,8 @@ def test_run_sequence_passes_history_in_order():
 
     def fake_run(question, history=None, use_pubmed=False):
         seen.append([m["content"] for m in (history or []) if m["role"] == "user"])
-        return _result("answer to " + question,
+        return _result("answer to " + question +
+                       " [来源：2023-fujita-brain-volume-aging.pdf p.1]",
                        cits=_cits(("2023-fujita-brain-volume-aging.pdf", 1)))
 
     def fake_router(state):

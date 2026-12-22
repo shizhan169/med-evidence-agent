@@ -881,7 +881,7 @@ def test_run_checkpointer_failure_falls_back(monkeypatch):
               "citations": [], "verify_failures": []}
     monkeypatch.setattr("app.agent._get_checkpointer_cm", lambda: _BoomCM())
     monkeypatch.setattr("app.agent._run_with_graph",
-                        lambda query, history=None, use_pubmed=True: canned)
+                        lambda query, history=None, use_pubmed=True, **kwargs: canned)
     assert agent.run("总白质体积在几岁达到峰值？", thread_id="t1") == canned
 
 

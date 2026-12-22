@@ -96,7 +96,11 @@ def test_ask_unchanged(monkeypatch):
     resp = client.post("/ask", json={"query": "总白质体积在几岁达到峰值？"})
     assert resp.status_code == 200
     data = resp.json()
-    assert set(data.keys()) == {"answer", "verified", "answer_status", "citations"}
+    # S1.3：新增 actual/candidate/trace 分离字段，citations=实际引用
+    assert set(data.keys()) == {"answer", "verified", "answer_status", "citations",
+                                "actual_citations", "candidate_citations",
+                                "candidate_chunks", "trace", "error_code"}
+    assert data["actual_citations"] == data["citations"]
     assert data["answer"] == ANSWER
     assert data["verified"] is True
     assert data["answer_status"] == "verified"
