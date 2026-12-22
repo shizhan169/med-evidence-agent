@@ -76,6 +76,8 @@ RRF_POOL_PER_SIDE = 15
 # 上下文组装：返回给回答员的片段总长度预算（字符数），约 10 个片段；
 # 超了按相关性顺序截断，排在前面的优先保留。
 MAX_CONTEXT_CHARS = 12000
+# S3 默认检索模式（离线对照后定，见 S3 报告；MEDEV_S3_RETRIEVAL 可覆盖回退）
+S3_DEFAULT_RETRIEVAL_MODE = "prod"
 
 # 检索层输入校验（3.4）：与 app/harness.py 的 _PARAM_LIMITS 对齐——
 # local_search 的 query 限 2000 字符、top_k 限 1~50。retriever_node
@@ -187,7 +189,10 @@ def rewrite_query_for_retrieval(query: str, history: list = None, llm_call=None)
             rewritten = ""
         rewritten = (rewritten or "").strip()
         if _looks_like_question(rewritten):
-            return rewritten
+            from .s3_quality import preserve_query_constraints
+            guarded = preserve_query_constraints(q, rewritten)
+            if guarded:
+                return guarded
     return f"{prev} {q}"
 
 
@@ -213,8 +218,13 @@ def translate_query_to_english(query: str, llm_call=None) -> str:
     translated = (translated or "").strip()
     if not translated or _has_chinese(translated) or len(translated) > 500:
         return q
-    print(f"[translate] 查询翻译：{q} → {translated}")
-    return translated
+    from .s3_quality import preserve_query_constraints
+    guarded = preserve_query_constraints(q, translated)
+    if not guarded:
+        print("[translate] 翻译丢了否定/约束，退回原问题检索")
+        return q
+    print(f"[translate] 查询翻译：{q} → {guarded}")
+    return guarded
 
 
 def _get_bm25_index(collection):
@@ -247,6 +257,8 @@ def _get_bm25_index(collection):
                 "source": meta.get("source", "未知"),
                 "page": meta.get("page", "?"),
                 "id": cid,
+                "chunk_start": meta.get("chunk_start", 0),
+                "type": meta.get("type", "text"),
             }
         )
     if not corpus:
@@ -282,7 +294,7 @@ def _keyword_chunks(collection, tokens: list, limit: int = 5, exclude_ids=None, 
                 continue
             # 带上 id：retrieve() 做 RRF 融合时按 id 去重（同一片段在向量和
             # BM25 两路都出现时分数相加）；最终返回前再去掉 id，对外格式不变。
-            out.append({"id": c["id"], "text": _strip_context(c["text"]), "source": c["source"], "page": c["page"]})
+            out.append({"id": c["id"], "text": _strip_context(c["text"]), "source": c["source"], "page": c["page"], "chunk_start": c.get("chunk_start", 0), "type": c.get("type", "text")})
             if len(out) >= limit:
                 break
         return out
@@ -326,7 +338,7 @@ def _get_reranker():
     try:
         from sentence_transformers import CrossEncoder
 
-        _reranker = CrossEncoder(RERANKER_MODEL)
+        _reranker = CrossEncoder(RERANKER_MODEL, max_length=512)  # S3.1：模型上限，超长截断而非报错失效
     except Exception as e:
         print(f"[rerank] 重排模型不可用（{e}），退回不重排："
               f"请用 ModelScope 下模型到 {RERANKER_MODEL}")
@@ -493,7 +505,9 @@ def _vector_chunks(collection, query: str, limit: int, where: dict = None) -> li
         ids = (res.get("ids") or [[]])[0]
         return [
             {"id": cid, "text": _strip_context(doc),
-             "source": meta.get("source", "未知"), "page": meta.get("page", "?")}
+             "source": meta.get("source", "未知"), "page": meta.get("page", "?"),
+             "chunk_start": meta.get("chunk_start", 0),
+             "type": meta.get("type", "text")}
             for doc, meta, cid in zip(docs, metas, ids)
         ]
     except Exception as e:
@@ -550,9 +564,15 @@ def _assemble_context(chunks: list, max_chars: int = MAX_CONTEXT_CHARS) -> list:
 
 
 def _drop_ids(chunks: list) -> list:
-    """去掉 RRF 融合用的内部 "id"，对外返回格式和原来一样
-    （只有 text / source / page）。"""
-    return [{k: v for k, v in c.items() if k != "id"} for c in chunks]
+    """内部 "id" 对外改名 "chunk_id"（S3.3 证据契约的片段 ID）；
+    text / source / page 旧字段不变。"""
+    out = []
+    for c in chunks:
+        item = {k: v for k, v in c.items() if k != "id"}
+        if c.get("id"):
+            item["chunk_id"] = c["id"]
+        out.append(item)
+    return out
 
 
 def _norm_key(text: str) -> str:
@@ -754,6 +774,54 @@ readiness_status = get_store_status
 store_status = get_store_status
 
 
+def _adjacent_chunks(collection, chunks: list, head: int = 5) -> list:
+    """邻接片段（S3.1 试验）：为前 head 条各补同篇下一 chunk
+    （按 page/chunk_start 序），跨 chunk 边界的原句靠相邻片段拼回。
+    只补不删，预算由 _assemble_context 控制。"""
+    try:
+        _, all_chunks = _get_bm25_index(collection)
+    except Exception:
+        return []
+    by_source = {}
+    for c in all_chunks:
+        by_source.setdefault(c.get("source"), []).append(c)
+    nxt = {}
+    for lst in by_source.values():
+        lst.sort(key=lambda c: (c.get("page", 0), c.get("chunk_start", 0), c.get("id", "")))
+        for a, b in zip(lst, lst[1:]):
+            nxt[a["id"]] = b
+    seen = {c.get("id") for c in chunks}
+    out = []
+    for c in chunks[:head]:
+        n = nxt.get(c.get("id"))
+        if n and n["id"] not in seen:
+            out.append({"id": n["id"], "text": _strip_context(n["text"]),
+                        "source": n["source"], "page": n["page"],
+                        "chunk_start": n.get("chunk_start", 0),
+                        "type": n.get("type", "text")})
+            seen.add(n["id"])
+    return out
+
+
+def _per_paper_quota(pool: list, named: list, top_k: int, quota: int = 2) -> list:
+    """按篇配额（S3.1 试验）：每篇点名论文至少 quota 条，其余按 RRF 序填满。"""
+    chosen, chosen_ids = [], set()
+    for src in named:
+        for c in pool:
+            if c.get("source") == src and c.get("id") not in chosen_ids:
+                chosen.append(c)
+                chosen_ids.add(c.get("id"))
+                if sum(1 for x in chosen if x.get("source") == src) >= quota:
+                    break
+    for c in pool:
+        if len(chosen) >= top_k:
+            break
+        if c.get("id") not in chosen_ids:
+            chosen.append(c)
+            chosen_ids.add(c.get("id"))
+    return chosen[:top_k]
+
+
 def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     """混合检索并返回明确状态。
 
@@ -793,9 +861,15 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     content_query = _comparison_content_query(query, named) if len(named) >= 2 else ""
     vector_query = content_query or translate_query_to_english(query, llm_call=llm_call)
     tokens = _query_tokens(content_query or query)
-    use_rerank = _get_reranker() is not None
+    # S3 检索模式（MEDEV_S3_RETRIEVAL）：prod=S2 行为（有重排模型则重排 keep5）；
+    # rrf10=关重排保留10；rerank10=融合15重排保留10；pool30=每路30融合30取10；
+    # quota=pool30+按篇配额2；adjacent=rrf10+邻接片段。默认见 s3_quality 与报告。
+    from .s3_quality import s3_retrieval_mode
+    mode = s3_retrieval_mode() or S3_DEFAULT_RETRIEVAL_MODE
+    use_rerank = mode in ("prod", "rerank10") and _get_reranker() is not None
+    pool_per_side = 30 if mode in ("pool30", "quota") else RRF_POOL_PER_SIDE
 
-    if len(named) >= 2:
+    if len(named) >= 2 and mode in ("prod", "rrf10", "rerank10", "adjacent"):
         try:
             fused = _retrieve_per_paper(collection, vector_query, tokens, named, top_k)
         except RetrievalError:
@@ -806,13 +880,13 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
         vector_chunks, keyword_chunks = [], []
         failures = []
         try:
-            vector_chunks = _vector_chunks(collection, vector_query, limit=RRF_POOL_PER_SIDE)
+            vector_chunks = _vector_chunks(collection, vector_query, limit=pool_per_side)
         except RetrievalError as e:
             failures.append(e)
             degradations.append({"kind": "vector_retrieval_failed", "error": str(e),
                                  "error_code": e.error_code})
         try:
-            keyword_chunks = _keyword_chunks(collection, tokens, limit=RRF_POOL_PER_SIDE)
+            keyword_chunks = _keyword_chunks(collection, tokens, limit=pool_per_side)
         except RetrievalError as e:
             failures.append(e)
             degradations.append({"kind": "keyword_retrieval_failed", "error": str(e),
@@ -820,10 +894,23 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
         if len(failures) == 2:
             raise RetrievalDependencyError(
                 "向量与关键词检索均失败：" + "；".join(str(e) for e in failures))
-        fuse_k = RERANK_POOL_PER_SIDE if use_rerank else top_k
-        fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=fuse_k)
+        if mode == "quota" and len(named) >= 2:
+            pool = _rrf_fuse([vector_chunks, keyword_chunks], top_k=30)
+            fused = _per_paper_quota(pool, named, top_k)
+        elif mode in ("pool30", "quota"):
+            fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=top_k)
+        else:
+            fuse_k = RERANK_POOL_PER_SIDE if use_rerank else top_k
+            fused = _rrf_fuse([vector_chunks, keyword_chunks], top_k=fuse_k)
     if use_rerank:
-        chunks = _drop_ids(_assemble_context(_rerank(query, fused)))
+        keep = top_k if mode == "rerank10" else RERANK_TOP_K
+        # 多篇按篇池已是 top_k 量级，重排 keep 不得小于池子本身
+        if len(named) >= 2:
+            keep = max(keep, min(top_k, len(fused)))
+        chunks = _drop_ids(_assemble_context(_rerank(query, fused, top_k=keep)))
+    elif mode == "adjacent":
+        chunks = _drop_ids(_assemble_context(
+            fused + _adjacent_chunks(collection, fused)))
     else:
         chunks = _drop_ids(_assemble_context(fused))
     status = "degraded" if degradations else ("ok" if chunks else "zero_hit")
