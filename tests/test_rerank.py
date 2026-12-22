@@ -168,6 +168,7 @@ def test_bm25_prefers_figure4_caption_for_f02():
 
 
 def test_retrieve_uses_reranker_when_available(temp_chroma, monkeypatch):
+    monkeypatch.setenv("MEDEV_S3_RETRIEVAL", "prod")  # S3 默认 adjacent，此测 prod 重排行为
     rag.add_chunks(_seed_chunks())
     monkeypatch.setattr(rag, "_get_reranker", lambda: _FakeReranker())
     found = rag.retrieve("TARGET brain volume aging", top_k=10)
@@ -176,6 +177,7 @@ def test_retrieve_uses_reranker_when_available(temp_chroma, monkeypatch):
 
 
 def test_retrieve_falls_back_without_reranker(temp_chroma, monkeypatch):
+    monkeypatch.setenv("MEDEV_S3_RETRIEVAL", "prod")
     rag.add_chunks(_seed_chunks())
     monkeypatch.setattr(rag, "_get_reranker", lambda: None)
     found = rag.retrieve("TARGET brain volume aging", top_k=10)

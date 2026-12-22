@@ -77,7 +77,7 @@ RRF_POOL_PER_SIDE = 15
 # 超了按相关性顺序截断，排在前面的优先保留。
 MAX_CONTEXT_CHARS = 12000
 # S3 默认检索模式（离线对照后定，见 S3 报告；MEDEV_S3_RETRIEVAL 可覆盖回退）
-# 离线对照：rrf10+邻接(前10) 44/71 事实、19/36 整题、救6伤0（vs rrf10 38/71、16/36）；
+# 离线对照：按篇/全局 rrf10+邻接(前10) 43/71 事实、19/36 整题、救5伤0（vs rrf10 38/71、16/36）；
 # prod 重排keep5 为 35/71、15/36。生成质量未测，MEDEV_S3_RETRIEVAL=prod 回退。
 S3_DEFAULT_RETRIEVAL_MODE = "adjacent"
 
@@ -871,7 +871,7 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     use_rerank = mode in ("prod", "rerank10", "rerank30") and _get_reranker() is not None
     pool_per_side = 30 if mode in ("pool30", "quota", "rerank30") else RRF_POOL_PER_SIDE
 
-    if len(named) >= 2 and mode in ("prod", "rrf10", "rerank10"):  # adjacent 用全局池，与离线对照口径一致
+    if len(named) >= 2 and mode in ("prod", "rrf10", "rerank10", "adjacent"):
         try:
             fused = _retrieve_per_paper(collection, vector_query, tokens, named, top_k)
         except RetrievalError:
