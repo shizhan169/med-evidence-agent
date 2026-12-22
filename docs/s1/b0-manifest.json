@@ -1,0 +1,457 @@
+{
+  "stage": "S1",
+  "version": "B0",
+  "run_id": "20261222-s1-2251",
+  "git": {
+    "branch": "v3-s1-baseline",
+    "head": "c66cc6b0ce26b6996c1398c6488ddbf68ff2897a",
+    "worktree": "/home/hatch/workspace/med-evidence-agent-v3-s1",
+    "remote_push_authorized": false
+  },
+  "environment": {
+    "os": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "test_python": "/home/hatch/.medtest-venv/bin/python",
+    "requirements_txt_sha256": "cc304240d5fd32553d7e5349e824b017bdaba0e64cdc6114aaa68e559c2feabb",
+    "requirements_txt": [
+      "fastapi==0.115.0",
+      "uvicorn==0.31.1  # mcp 1.30.0 要求 uvicorn>=0.31.1，0.30.0 装不上（2026-11-26 用户本地 pip 实测冲突）",
+      "pydantic==2.11.0  # mcp 1.30.0 要求 pydantic>=2.11.0，2.9.0 装不上（2026-11-26 用户本地 pip 实测冲突）",
+      "python-dotenv==1.0.1",
+      "langgraph==0.2.0",
+      "langchain-core>=0.2.27,<0.3",
+      "chromadb==0.5.0",
+      "rank-bm25==0.2.2  # 关键词检索（BM25），和向量检索做混合检索",
+      "numpy>=1.22,<2  # chromadb 0.5.0 不兼容 numpy 2.x（np.float_ 已移除）",
+      "pypdf==4.2.0",
+      "PyMuPDF==2.2  # VLM 读图：把 PDF 页面渲染成图片（第二阶段 2.3，app/vision.py 用）",
+      "sentence-transformers==3.0.0",
+      "openai==1.40.0",
+      "streamlit==1.37.0",
+      "pytest==8.3.0",
+      "httpx==0.27.1  # mcp 1.30.0 要求 httpx>=0.27.1，0.27.0 装不上（2026-11-26 用户本地 pip 实测冲突）",
+      "langsmith==0.1.147  # LangSmith 追踪（只在 LANGSMITH_* 环境变量设置时启用）；0.1.x 才能配 langchain-core 0.2.x（它要求 langsmith<0.2.0），升 langchain-core 时一起升",
+      "langgraph-checkpoint-sqlite==1.0.0  # SQLite checkpointer（会话持久化）；1.0.x 才能配 langgraph 0.2.0 的 langgraph-checkpoint 1.x，升 langgraph 时一起升",
+      "mcp==1.30.0  # MCP 客户端（Python SDK），直连 PubMed MCP 服务端；不用 langchain-mcp-adapters——它所有版本都要求 langchain-core>=0.3.36，和本项目 langgraph 0.2.0 / langchain-core 0.2.x 的钉版冲突（pip 解析失败，2026-11-26 实测），等升级到 langchain-core 0.3+/langgraph 1.x 再换 MultiServerMCPClient"
+    ],
+    "actual_test_venv_freeze": [
+      "aiohappyeyeballs==2.7.1",
+      "aiohttp==3.14.5",
+      "aiohttp-retry==2.9.1",
+      "aiosignal==1.4.0",
+      "aiosqlite==0.22.1",
+      "annotated-doc==0.0.7",
+      "annotated-types==0.8.0",
+      "anyio==4.16.0",
+      "asgiref==3.13.0",
+      "attrs==26.1.0",
+      "bcrypt==5.0.0",
+      "build==1.6.1",
+      "certifi==2026.11.20",
+      "cffi==2.1.1",
+      "charset-normalizer==3.5.3",
+      "chroma-hnswlib==0.7.3",
+      "chromadb==0.5.0",
+      "click==8.5.1",
+      "cloudpickle==3.1.3",
+      "coverage==7.17.5",
+      "cryptography==50.0.2",
+      "cuda-bindings==13.5.0",
+      "cuda-pathfinder==1.9.1",
+      "cuda-toolkit==13.2.2",
+      "distro==1.9.0",
+      "durationpy==0.12",
+      "fastapi==0.165.0",
+      "filelock==4.3.1",
+      "flatbuffers==25.12.19",
+      "frozenlist==1.8.0",
+      "fsspec==2026.9.0",
+      "googleapis-common-protos==1.76.0",
+      "grpcio==1.85.4",
+      "h11==0.16.0",
+      "hf-xet==1.8.0",
+      "httpcore==1.0.9",
+      "httpcore2==2.16.2",
+      "httptools==0.9.0",
+      "httpx==0.27.1",
+      "httpx-sse==0.4.3",
+      "httpx2==2.16.2",
+      "huggingface_hub==0.36.2",
+      "idna==3.20",
+      "importlib_resources==7.1.0",
+      "iniconfig==2.3.1",
+      "Jinja2==3.1.6",
+      "jiter==0.19.0",
+      "joblib==1.6.0",
+      "jsonpatch==1.48",
+      "jsonpointer==3.12",
+      "jsonschema==4.26.0",
+      "jsonschema-specifications==2025.9.1",
+      "kubernetes==36.0.3",
+      "langchain-core==1.8.4",
+      "langchain-protocol==0.0.22",
+      "langgraph==1.2.24",
+      "langgraph-checkpoint==4.3.2",
+      "langgraph-checkpoint-sqlite==3.1.3",
+      "langgraph-prebuilt==1.1.3",
+      "langgraph-sdk==0.4.14",
+      "langsmith==0.16.2",
+      "markdown-it-py==4.3.0",
+      "MarkupSafe==3.0.4",
+      "mcp==1.30.0",
+      "mdurl==0.1.2",
+      "mmh3==5.3.1",
+      "mpmath==1.3.0",
+      "multidict==7.2.1",
+      "narwhals==2.29.0",
+      "networkx==3.7",
+      "numpy==1.26.4",
+      "nvidia-cublas==13.4.1.3",
+      "nvidia-cuda-cccl==13.3.5.0.6",
+      "nvidia-cuda-cupti==13.2.86",
+      "nvidia-cuda-nvrtc==13.2.86",
+      "nvidia-cuda-runtime==13.2.86",
+      "nvidia-cudnn-cu13==9.26.0.51",
+      "nvidia-cufft==12.2.0.57",
+      "nvidia-cufile==1.17.1.22",
+      "nvidia-cusolver==12.2.0.11",
+      "nvidia-cusparse==12.7.10.12",
+      "nvidia-cusparselt-cu13==0.8.1",
+      "nvidia-nccl-cu13==2.30.7",
+      "nvidia-nvjitlink==13.5.37",
+      "nvidia-nvshmem-cu13==3.7.2",
+      "nvidia-nvtx==13.2.86",
+      "oauthlib==4.0.1",
+      "onnxruntime==1.32.0",
+      "openai==1.40.0",
+      "opentelemetry-api==1.45.2",
+      "opentelemetry-exporter-otlp-common==0.66b2",
+      "opentelemetry-exporter-otlp-proto-common==1.45.2",
+      "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+      "opentelemetry-instrumentation==0.66b2",
+      "opentelemetry-instrumentation-asgi==0.66b2",
+      "opentelemetry-instrumentation-fastapi==0.66b2",
+      "opentelemetry-proto==1.45.2",
+      "opentelemetry-sdk==1.45.2",
+      "opentelemetry-semantic-conventions==0.66b2",
+      "opentelemetry-util-http==0.66b2",
+      "orjson==3.13.0",
+      "ormsgpack==1.13.1",
+      "overrides==7.7.0",
+      "packaging==26.4",
+      "pillow==13.0.0",
+      "pip==24.0",
+      "pluggy==1.7.0",
+      "posthog==8.2.3",
+      "propcache==0.5.4",
+      "protobuf==7.36.2",
+      "psutil==7.2.2",
+      "pycparser==3.12",
+      "pydantic==2.11.0",
+      "pydantic_core==2.33.0",
+      "pydantic-settings==2.16.3",
+      "Pygments==2.21.0",
+      "PyJWT==2.15.1",
+      "pymupdf==2.2",
+      "pymupdf_layout==2.2",
+      "pymupdf4llm==2.2",
+      "pypdf==4.2.0",
+      "PyPika==0.51.1",
+      "pyproject_hooks==1.3.3",
+      "pytest==9.2.0",
+      "pytest-cov==7.1.0",
+      "python-dateutil==4.0.0",
+      "python-dotenv==1.2.4",
+      "python-multipart==0.0.34",
+      "PyYAML==6.0.4",
+      "rank-bm25==0.2.2",
+      "referencing==0.37.0",
+      "regex==2026.11.23",
+      "requests==2.34.2",
+      "requests-oauthlib==2.0.0",
+      "requests-toolbelt==1.0.0",
+      "rich==15.0.0",
+      "rpds-py==2026.9.1",
+      "safetensors==0.8.0",
+      "scikit-learn==1.5.2",
+      "scipy==1.13.1",
+      "sentence-transformers==3.0.0",
+      "setuptools==84.2.1",
+      "shellingham==1.5.4",
+      "six==1.17.0",
+      "sniffio==1.3.1",
+      "sqlite-vec==0.1.9",
+      "sse-starlette==3.7.1",
+      "starlette==1.10.0",
+      "sympy==1.14.0",
+      "tabulate==0.10.0",
+      "tenacity==9.2.1",
+      "threadpoolctl==3.8.0",
+      "tokenizers==0.22.2",
+      "torch==2.15.0",
+      "tqdm==4.70.1",
+      "transformers==4.57.6",
+      "triton==3.9.0",
+      "truststore==0.10.5",
+      "typer==0.29.2",
+      "typing_extensions==4.16.0",
+      "typing-inspection==0.4.5",
+      "tzdata==2026.6",
+      "urllib3==2.8.0",
+      "uuid_utils==0.19.0",
+      "uvicorn==0.31.1",
+      "uvloop==0.23.0",
+      "watchfiles==1.3.0",
+      "websocket-client==1.9.2",
+      "websockets==17.4",
+      "wrapt==2.5.2",
+      "xxhash==4.1.0",
+      "yarl==1.25.1",
+      "zstandard==0.25.0"
+    ],
+    "dependency_note": "Actual ~/.medtest-venv versions differ from requirements.txt pins (notably langgraph/langchain-core/pytest); recorded as-is, not upgraded in S1."
+  },
+  "env_template": {
+    "path": ".env.example",
+    "sha256": "bb0b7b020e04cc57545c3effc080e51b78f449b90d7f328574349b7c8319be1c",
+    "secrets_included": false
+  },
+  "models": {
+    "llm_default": "qwen-plus",
+    "vlm_default": "qwen3-vl-plus (env template) / qwen-vl-plus (config default)",
+    "embedding": "./models/bge-m3",
+    "reranker": "./models/bge-reranker-base; env template disables via ./models/disabled",
+    "real_calls_authorized": false
+  },
+  "papers": {
+    "count": 30,
+    "files": [
+      {
+        "path": "data/papers/2008-shaw-neurodevelopmental-trajectories-cerebral-cortex.pdf",
+        "bytes": 390173,
+        "sha256": "b5e64d2b6f858cdf38aacc482ac92eb4e5d463772e0e3cdcd3e5109054ed796b"
+      },
+      {
+        "path": "data/papers/2012-hedman-human-brain-changes-review-56-longitudinal-mri.pdf",
+        "bytes": 1527450,
+        "sha256": "f94cebc8cb5b4bc008a0feeb2c5d4c4fbba460846facfdaa86dca70833090aea"
+      },
+      {
+        "path": "data/papers/2016-marquand-heterogeneity-normative-models.pdf",
+        "bytes": 6377734,
+        "sha256": "9c4e552a4f03af74b8da156c0cb58c78e4ff81517eeb040df4a70f88d84458d7"
+      },
+      {
+        "path": "data/papers/2017-coupe-unified-analysis-brain-maturation-aging.pdf",
+        "bytes": 1187501,
+        "sha256": "6f8134e9e27b3b9979529bd4efcb8a56334833b56e67b957b165fb9a6f56280c"
+      },
+      {
+        "path": "data/papers/2018-fortin-harmonization-cortical-thickness.pdf",
+        "bytes": 1178759,
+        "sha256": "754aa2b361739de7ec6e4d5621379fc42b7a3c874b3a0b2d51144e2094602327"
+      },
+      {
+        "path": "data/papers/2018-wolfers-heterogeneous-phenotype-schizophrenia-bipolar.pdf",
+        "bytes": 2647999,
+        "sha256": "dec0bbe0b8237c4f2434130a6a06732a4a51d7da2cc05a08bfcc008267660c66"
+      },
+      {
+        "path": "data/papers/2020-pomponio-harmonization-mri-datasets.pdf",
+        "bytes": 4736746,
+        "sha256": "140a6512ad35862ae1ea9f151c971a3f7cdc20c28e0e00eba789115a7dbbd4c0"
+      },
+      {
+        "path": "data/papers/2021-dimitrova-phenotyping-preterm-brain.pdf",
+        "bytes": 4145210,
+        "sha256": "05a7d866b794149b12fcb0328dfff929cdc6c3e4b9981518facb3dd62873c05c"
+      },
+      {
+        "path": "data/papers/2021-romero-unified-analysis-cerebellum-maturation-aging.pdf",
+        "bytes": 5590038,
+        "sha256": "4223108055b3c5e8e0dde2d07530dafd1642845c957b989efa06fd06d38a6293"
+      },
+      {
+        "path": "data/papers/2022-bayer-site-variation-normative-models.pdf",
+        "bytes": 3944525,
+        "sha256": "f63fb9388c64d2ae2df8bcdea9daad81f4f7364de7c2f1a182bf614357da53de"
+      },
+      {
+        "path": "data/papers/2022-bethlehem-brain-charts.pdf",
+        "bytes": 7966051,
+        "sha256": "ffde3c008f29c7e874296f5aa950969a7c01d989c62d8f794ec4d0ace05002b4"
+      },
+      {
+        "path": "data/papers/2022-brouwer-genetic-variants-longitudinal-brain-structure.pdf",
+        "bytes": 7425212,
+        "sha256": "56a2b27656edd410b01539e052189a76f34bec5cb1e79dfd74a9f5fbb5ed74fb"
+      },
+      {
+        "path": "data/papers/2022-kia-closing-lifecycle-normative-modeling.pdf",
+        "bytes": 4286481,
+        "sha256": "96d0806abdd173b70f0dd6b7dd50a6fe83515657dd7c54e2ee5bce738ae94eaa"
+      },
+      {
+        "path": "data/papers/2022-poos-longitudinal-brain-atrophy-ftd.pdf",
+        "bytes": 740256,
+        "sha256": "0ca7b9374bd4bbadeb8f7eff8aaa560fd195cf38374b92d713cb5d0cad3e2535"
+      },
+      {
+        "path": "data/papers/2022-rutherford-brain-growth-aging-precision.pdf",
+        "bytes": 15020197,
+        "sha256": "9099bb184c730593db347a11fa34cd3ef38cebd53c3ec454e1f8892fb5df7c26"
+      },
+      {
+        "path": "data/papers/2022-rutherford-normative-modeling-framework-psychiatry.pdf",
+        "bytes": 2610564,
+        "sha256": "ec1264ca66d0e2eb8d6f36ca35dfd7b8b0a54beb04cc5bd7fb2685ecdf049c47"
+      },
+      {
+        "path": "data/papers/2023-dibiase-mapping-brain-charts.pdf",
+        "bytes": 1800688,
+        "sha256": "6727891cf37cea1ccc924fc7d716e696840f2026a760a476a4067d071ea3d110"
+      },
+      {
+        "path": "data/papers/2023-fujita-brain-volume-aging.pdf",
+        "bytes": 1608423,
+        "sha256": "5e9bdfe0703cfa19c4bd93960fb37c1454739725601a2ce9f56a4c3f7e8e2bb4"
+      },
+      {
+        "path": "data/papers/2023-segal-regional-circuit-network-heterogeneity.pdf",
+        "bytes": 10354294,
+        "sha256": "6e2aa169049dcd7d98fc6cc13c04785a60bbb092f76db6c139e9110a9793155c"
+      },
+      {
+        "path": "data/papers/2024-gaiser-cortical-thickness-trajectories-children.pdf",
+        "bytes": 8196689,
+        "sha256": "9bb183083d83eb05c77a5d2eaba798bb773165e71c8125310982caaafa6f8f43"
+      },
+      {
+        "path": "data/papers/2024-ge-centilebrain.pdf",
+        "bytes": 3925266,
+        "sha256": "1f5af6c2ec3c54f3d35f7697737c5b8b62f273d29f21bf607fe3892c8b07dd33"
+      },
+      {
+        "path": "data/papers/2024-verdi-personalizing-progressive-changes-alzheimers.pdf",
+        "bytes": 2987640,
+        "sha256": "20d3a016ce525016b40accd7a56a79f8979f68047feebe930c2219de05b8856b"
+      },
+      {
+        "path": "data/papers/2025-cirstian-white-matter-development-autism.pdf",
+        "bytes": 2261111,
+        "sha256": "110eda3504f128cf62a21cdc1bd3dbd9702f035bbc6f6df988f07cf42917ee3d"
+      },
+      {
+        "path": "data/papers/2025-fraza-neurodegenerative-progression-parkinsons.pdf",
+        "bytes": 3352618,
+        "sha256": "b181f15e938c4ff177e44097d45ce89a72994658fd05f344886b0457388f6e00"
+      },
+      {
+        "path": "data/papers/2025-kafadar-conditional-longitudinal-brain-growth.pdf",
+        "bytes": 1299718,
+        "sha256": "23c000e142ce326eb696904e5b1bbb4eded92b1f4ef919bb82ce556896f7d0af"
+      },
+      {
+        "path": "data/papers/2025-parker-generalizable-mri-normative-modelling.pdf",
+        "bytes": 4250908,
+        "sha256": "b4cbbcb0fbf9d7d5a3f4f02697da1bd8ca6477a9855bfe6dfaff25ad7d45fafe"
+      },
+      {
+        "path": "data/papers/2025-rehak-buckova-normative-models-longitudinal-changes.pdf",
+        "bytes": 8784513,
+        "sha256": "fdd1ffc6b5c01780f6ac9df16324d01ea5bb6b3b6fc7eee4c146c01beab217ca"
+      },
+      {
+        "path": "data/papers/2026-bayer-charting-velocity-brain-growth.pdf",
+        "bytes": 35078324,
+        "sha256": "041dd14537b460dfe0e61a491fcde85ea6590d657b07b1229067767e690c9b67"
+      },
+      {
+        "path": "data/papers/2026-ho-unified-multi-cohort-harmonisation.pdf",
+        "bytes": 3137337,
+        "sha256": "50d5c60ae94e62b283d151655f72a49c779bb44c71f076c342961e80ec5bf168"
+      },
+      {
+        "path": "data/papers/2026-seidel-baseline-cortical-thickness.pdf",
+        "bytes": 7377974,
+        "sha256": "5fba26cde8561d564f430cc0c11dc25b68c431218d29f395db793a3f03b0d0eb"
+      }
+    ]
+  },
+  "prompts": [
+    {
+      "path": "prompts/answerer/v1.txt",
+      "bytes": 763,
+      "sha256": "ae58658be0b99e5f382cd9bdde1d297c79a9465da26e1217fadbbacb19d78a94"
+    },
+    {
+      "path": "prompts/chart_reader/v1.txt",
+      "bytes": 323,
+      "sha256": "a278723ea271743da394dfd8812e9dc654730b67120ce413d02e3d9c9c42fe61"
+    },
+    {
+      "path": "prompts/executor/v1.txt",
+      "bytes": 975,
+      "sha256": "b9b6e5b38adc6a65d69c25f3a6e320a6d0a56e5b5fbaeb78c39a3905931ab6fe"
+    },
+    {
+      "path": "prompts/planner/v1.txt",
+      "bytes": 963,
+      "sha256": "07dba73978b9e7742528f7823a5cd33062597c398e50698737256c64f8789756"
+    },
+    {
+      "path": "prompts/pubmed_answerer/v1.txt",
+      "bytes": 593,
+      "sha256": "5f13e6e8893125eec6dbff283546b7d0e9e4f94a8cef5fa1a1b1bc4d88b2f30f"
+    },
+    {
+      "path": "prompts/pubmed_answerer/v2.txt",
+      "bytes": 1548,
+      "sha256": "38890ea319b89ae32df3754fdd7fb3764c306984451061e69094f3be334ee76d"
+    },
+    {
+      "path": "prompts/pubmed_retry/v1.txt",
+      "bytes": 306,
+      "sha256": "de6118f291a43d9a917282daade446ae32b888ba8176de38cb5061a9a76da54d"
+    },
+    {
+      "path": "prompts/retry/v1.txt",
+      "bytes": 263,
+      "sha256": "a6d5e0156d74d8b478bd541d7d6cf1b881b4afbe794645ef8c3bc56fcb90b5fb"
+    },
+    {
+      "path": "prompts/router/v1.txt",
+      "bytes": 1067,
+      "sha256": "06f1cff7b1e341b6cdbfb4dcaa30a3abf0062dbaf3783084e12100e098ba412f"
+    }
+  ],
+  "index_and_sessions": {
+    "expected_chunks": 5085,
+    "main_chroma_path": "/home/hatch/workspace/med-evidence-agent/data/chroma",
+    "main_chroma_sqlite_bytes": 147456,
+    "embedding_model_present_in_main": false,
+    "reranker_present_in_main": true,
+    "checkpoint_db_present_in_main": false,
+    "backup_instruction": "Do not overwrite main index/session DB. Copy data/chroma and data/checkpoints.db (if present) to a timestamped private backup before any ingest or fault test; S1 uses isolated/tmp copies only.",
+    "store_count_status": "pending audit by diagnostic worker"
+  },
+  "historical_results": {
+    "dev_questions": 40,
+    "old_frozen_questions": 10,
+    "old_frozen_answered": "9/10",
+    "old_frozen_citation": "88.9% (8/9)",
+    "fabrication": 0,
+    "note": "Historical only; old frozen set not used for tuning in S1."
+  },
+  "unverified_image_metrics": {
+    "status": "not measured results",
+    "values": [
+      "50 dev + 20 frozen completed",
+      "19/20",
+      "95.9%",
+      "29.1%->97.3%",
+      "61/63"
+    ],
+    "note": "50+20 and thresholds are v3 plan targets to build/verify in S1-S5."
+  }
+}
