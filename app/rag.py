@@ -764,6 +764,8 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     error_code/status。单路（向量或 BM25）失败但另一路成功时降级返回，
     degradations 里记录原因。
     """
+    from . import harness as _harness
+    _harness.checkpoint(where="tool:local_search")  # S2：派发前查取消/截止
     if not isinstance(query, str) or not query.strip():
         return {"status": "invalid_input", "chunks": [], "store_count": None,
                 "degradations": []}

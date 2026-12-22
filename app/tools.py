@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import CHROMA_DIR, offline_tools_enabled
+from . import harness
 from .harness import validate_tool_params
 
 
@@ -146,7 +147,8 @@ def list_tools() -> list:
 
 def call_tool(name: str, **kwargs) -> dict:
     """统一调用入口：先校验权限（allowed/forbidden/离线出网），再校验
-    参数（白名单 + 类型），最后执行。任何失败都返回统一格式，不抛异常。
+    参数（白名单 + 类型），最后执行。工具失败返回统一格式不抛异常；
+    取消/截止/预算耗尽（RunControlError）例外，直接穿透。
     权限可用 _offline/_allowed_tools/_forbidden_tools 显式传，也可用
     tool_permission_context 设置当前运行策略。"""
     offline = kwargs.pop("_offline", None)
@@ -182,13 +184,32 @@ def call_tool(name: str, **kwargs) -> dict:
     param_error = validate_tool_params(name, call_kwargs)
     if param_error:
         return {"success": False, "data": None, "error": param_error}
+    # S2：真正派发前查取消/截止并预留调用预算（被拦截/参数不合法上面
+    # 已返回，不扣预算）；tool 事件只带工具名/状态/耗时。取消/超预算
+    # 是 BaseException，不走下面的失败返回、直接穿透到执行层。
+    ctx = harness.get_run_context()
+    if ctx is not None:
+        ctx.reserve_call(f"tool:{name}")
+        ctx.emit_progress("tool_started", tool=name, status="running")
+    timer = harness.Timer()
     try:
         data = tool.func(**call_kwargs)
+    except harness.RunControlError:
+        if ctx is not None:
+            ctx.emit_progress("tool_finished", tool=name, status="error",
+                              elapsed_ms=timer.elapsed_ms())
+        raise
     except Exception as e:
+        if ctx is not None:
+            ctx.emit_progress("tool_finished", tool=name, status="error",
+                              elapsed_ms=timer.elapsed_ms())
         return {"success": False, "data": None,
                 "error": f"工具 {name} 执行失败：{e}",
                 "error_code": getattr(e, "error_code", "tool_error"),
                 "blocked": isinstance(e, ToolPermissionError)}
+    if ctx is not None:
+        ctx.emit_progress("tool_finished", tool=name, status="success",
+                          elapsed_ms=timer.elapsed_ms())
     return {"success": True, "data": data, "error": None}
 
 

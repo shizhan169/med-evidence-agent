@@ -50,9 +50,26 @@ def _policy_kwargs(state):
     }
 
 
+def _tool_event(event_type, tool, status=None, elapsed_ms=None):
+    """发工具进度事件：只给工具名、状态、耗时，绝不透传参数/Prompt/
+    原始异常（S2 事件契约）。无运行上下文或进度关时 emit 自动抑制。"""
+    ctx = harness.get_run_context()
+    if ctx is None:
+        return
+    fields = {"tool": tool}
+    if status is not None:
+        fields["status"] = status
+    if elapsed_ms is not None:
+        fields["elapsed_ms"] = elapsed_ms
+    ctx.emit_progress(event_type, **fields)
+
+
 def _call_tool_for_state(state, name, **params):
     """所有 agent 工具调用的统一入口：先按本轮策略校验，拦截时不执行
-    工具函数（规划/重试/降级都走这里，无法绕过）。"""
+    工具函数（规划/重试/降级都走这里，无法绕过）。
+    S2：派发前查取消/截止（预算预留与 tool 事件在 call_tool 真正执行
+    工具函数时做，被拦截/参数不合法的调用不扣预算）。"""
+    harness.checkpoint(where=f"tool:{name}")
     blocked = check_tool_permission(name, **_policy_kwargs(state))
     if blocked:
         return blocked
@@ -399,10 +416,21 @@ def pubmed_node(state: State):
                                          tool="pubmed_search")}
     query = state.get("retrieval_query") or state["query"]
     en_query = _to_pubmed_query(query)
+    ctx = harness.get_run_context()
+    if ctx is not None:
+        ctx.reserve_call("tool:pubmed_search")
+    _tool_event("tool_started", "pubmed_search", status="running")
+    _pubmed_timer = harness.Timer()
     try:
         with tool_permission_context(**_policy_kwargs(state)):
             candidates = search_pubmed(en_query, top_k=PUBMED_CANDIDATE_K, sort="relevance")
+    except harness.RunControlError:
+        _tool_event("tool_finished", "pubmed_search", status="error",
+                    elapsed_ms=_pubmed_timer.elapsed_ms())
+        raise
     except Exception as e:
+        _tool_event("tool_finished", "pubmed_search", status="error",
+                    elapsed_ms=_pubmed_timer.elapsed_ms())
         tool_calls.append({"tool": "pubmed_search", "params": {"query": en_query},
                            "result": None, "success": False, "error": str(e),
                            "error_code": getattr(e, "error_code", "tool_error"),
@@ -410,6 +438,8 @@ def pubmed_node(state: State):
         return {"pubmed_results": [], "tool_calls": tool_calls,
                 "degradations": _degrade(state, "pubmed_failed", e,
                                          tool="pubmed_search")}
+    _tool_event("tool_finished", "pubmed_search", status="success",
+                elapsed_ms=_pubmed_timer.elapsed_ms())
     results = _rank_pubmed_results(candidates, en_query)
     if results:
         print(f"[pubmed] 候选 {len(candidates)} 篇，取前 {len(results)} 篇：{', '.join(r['pmid'] for r in results)}")
@@ -714,6 +744,29 @@ def _extract_paper_and_figure(query: str):
     return (paper or None), figure_no
 
 
+def _retrieve_with_events(query):
+    """本地检索的统一派发点：查取消/截止、预留调用预算、发
+    tool_started/tool_finished（只带工具名/状态/耗时）。RetrievalError
+    原样上抛由调用方按 S1 故障语义处理；取消/预算异常直接穿透。"""
+    from .rag import retrieve
+
+    ctx = harness.get_run_context()
+    if ctx is not None:
+        ctx.reserve_call("tool:local_search")
+    _tool_event("tool_started", "local_search", status="running")
+    timer = harness.Timer()
+    try:
+        with harness.node("retriever"):
+            chunks = retrieve(query, top_k=10, llm_call=_call_llm)
+    except BaseException:
+        _tool_event("tool_finished", "local_search", status="error",
+                    elapsed_ms=timer.elapsed_ms())
+        raise
+    _tool_event("tool_finished", "local_search", status="success",
+                elapsed_ms=timer.elapsed_ms())
+    return chunks
+
+
 def chart_read_node(state: State):
     """图表题节点：VLM 读图（先过统一权限），没图/被拦截时降级 retriever。
     降级必须进 degradations 轨迹；本地检索本身空库/依赖失败时记
@@ -763,7 +816,7 @@ def chart_read_node(state: State):
                                 "问题里抽不出论文/图号", tool="chart_read")
     try:
         with harness.node("retriever"):
-            chunks = retrieve(state.get("retrieval_query") or query, top_k=10, llm_call=_call_llm)
+            chunks = _retrieve_with_events(state.get("retrieval_query") or query)
     except RetrievalError as e:
         tool_calls.append({"tool": "local_search", "params": {"query": query},
                            "result": None, "success": False, "error": str(e),
@@ -801,7 +854,7 @@ def retriever_node(state: State):
                 "retrieval_status": "blocked"}
     try:
         with harness.node("retriever"):
-            chunks = retrieve(query, top_k=10, llm_call=_call_llm)
+            chunks = _retrieve_with_events(query)
     except RetrievalError as e:
         tool_calls.append({"tool": "local_search", "params": {"query": query},
                            "result": None, "success": False, "error": str(e),
@@ -826,6 +879,12 @@ def _call_llm(prompt: str) -> str:
     api_key = get_api_key()
     if not api_key:
         return ""
+    # S2：每次真实 LLM 派发前查取消/截止并预留调用预算（重试是新派发，
+    # 重新检查；总截止不因重试刷新）。取消/超预算以 BaseException 穿透
+    # 各节点的 except Exception 降级分支，不再派发新调用。
+    ctx = harness.get_run_context()
+    if ctx is not None:
+        ctx.reserve_call("llm")
     from openai import OpenAI
 
     client = OpenAI(api_key=api_key, base_url=LLM_BASE_URL, timeout=harness.LLM_TIMEOUT_SECONDS)
@@ -1317,18 +1376,55 @@ def _restore_history_summary(graph, config) -> str:
     return snapshot.values.get("history_summary") or ""
 
 
+# S2 节点阶段事件：节点进入时报进度（只报阶段，不报推理内容）。
+_NODE_PROGRESS = {
+    "router": "planning", "planner": "planning",
+    "executor": "retrieving", "retriever": "retrieving",
+    "chart_read": "retrieving", "pubmed": "retrieving",
+    "verifier": "verifying",
+    # answerer 不单独报：正文 token 必须核查后才发，生成阶段由
+    # heartbeat 覆盖，避免客户端误以为已核查正文在流出。
+}
+
+
+def _run_node(name, fn, state):
+    """图节点统一包装（图路径与顺序兜底共用）：进入前查取消/截止并发
+    阶段事件；返回前再查一次——取消发生在节点执行期间时在这里抛出，
+    该节点的 state 更新（含 verifier 追加的历史）不会被 checkpointer
+    持久化，迟到结果丢弃。verifier 决定重试时发 retrying。"""
+    ctx = harness.get_run_context()
+    if ctx is not None:
+        ctx.checkpoint(where=f"node:{name}")
+        progress = _NODE_PROGRESS.get(name)
+        if progress:
+            ctx.emit_progress(progress)
+    result = fn(state)
+    if ctx is not None:
+        if name == "verifier" and isinstance(result, dict) and result.get("retry"):
+            ctx.emit_progress("retrying", attempt=int(state.get("retries", 0)) + 1)
+        ctx.checkpoint(where=f"after:{name}")
+    return result
+
+
+def _wrap_node(name, fn):
+    def wrapped(state):
+        return _run_node(name, fn, state)
+    wrapped.__name__ = getattr(fn, "__name__", name)
+    return wrapped
+
+
 def _build_graph(checkpointer=None):
     from langgraph.graph import StateGraph, END
 
     graph = StateGraph(State)
-    graph.add_node("router", router_node)
-    graph.add_node("planner", planner_node)
-    graph.add_node("executor", executor_node)
-    graph.add_node("retriever", retriever_node)
-    graph.add_node("chart_read", chart_read_node)
-    graph.add_node("pubmed", pubmed_node)
-    graph.add_node("answerer", answerer_node)
-    graph.add_node("verifier", verifier_node)
+    graph.add_node("router", _wrap_node("router", router_node))
+    graph.add_node("planner", _wrap_node("planner", planner_node))
+    graph.add_node("executor", _wrap_node("executor", executor_node))
+    graph.add_node("retriever", _wrap_node("retriever", retriever_node))
+    graph.add_node("chart_read", _wrap_node("chart_read", chart_read_node))
+    graph.add_node("pubmed", _wrap_node("pubmed", pubmed_node))
+    graph.add_node("answerer", _wrap_node("answerer", answerer_node))
+    graph.add_node("verifier", _wrap_node("verifier", verifier_node))
     graph.set_entry_point("router")
     # router 之后的分流：vision 分支走 chart_read 节点（VLM 读图，
     # 没图可读时节点内部退回 retriever）；planning 走 planner，外部搜索走 pubmed。
@@ -1491,55 +1587,66 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
 def _run_sequential(initial: dict) -> dict:
     """LangGraph 不可用时的顺序执行兜底，流程和图里一致（含 Router、PubMed 分支和重试循环）。"""
     state: State = dict(initial)
-    state.update(router_node(state))
+    state.update(_run_node("router", router_node, state))
     dest = _route_after_router(state)
     if dest == "planner":
-        state.update(planner_node(state))
-        state.update(executor_node(state))
+        state.update(_run_node("planner", planner_node, state))
+        state.update(_run_node("executor", executor_node, state))
     elif dest == "chart_read":
-        state.update(chart_read_node(state))
+        state.update(_run_node("chart_read", chart_read_node, state))
     elif dest == "pubmed":
-        state.update(pubmed_node(state))
+        state.update(_run_node("pubmed", pubmed_node, state))
     else:
-        state.update(retriever_node(state))
+        state.update(_run_node("retriever", retriever_node, state))
         if _route_after_retriever(state) == "pubmed":
-            state.update(pubmed_node(state))
+            state.update(_run_node("pubmed", pubmed_node, state))
     while True:
-        state.update(answerer_node(state))
-        state.update(verifier_node(state))
+        state.update(_run_node("answerer", answerer_node, state))
+        state.update(_run_node("verifier", verifier_node, state))
         if state.get("answer_status") in ("verified", "partial") or not state.get("retry"):
             break
         if state.get("retry_target") == "executor":
             # 子任务证据不足：只重跑失败的子任务，再回回答员重新汇总
-            state.update(executor_node(state))
+            state.update(_run_node("executor", executor_node, state))
     return state
 
 
 def _run_with_graph(query: str, history=None, use_pubmed: bool = True,
                     offline: bool = False, allowed_tools=None,
                     forbidden_tools=None, request_id: str = None,
-                    started_at=None) -> dict:
-    """无持久化的问答路径（原来的 run 逻辑）：建图、invoke，
-    图不可用时退回顺序执行。
-    1.4：传入的历史超限时，被截掉的轮次先摘要进 history_summary（调一次 LLM，
-    失败退回规则式），再丢；短历史不截断、不调 LLM，和原来一样。"""
+                    started_at=None, history_summary=None) -> dict:
+    """无持久化的问答路径：建图、invoke。
+    S2 回退收窄：先建图（执行前初始化），建图失败且尚未调用任何模型/
+    工具时才退回顺序执行；已派发调用后图执行失败直接上抛，绝不从头
+    重跑（避免重复调用、重复写入）。取消/截止/预算异常永远上抛。
+    1.4：传入的历史超限时，被截掉的轮次先摘要进 history_summary（调一次
+    LLM，失败退回规则式），再丢；短历史不截断、不调 LLM，和原来一样。
+    history_summary 显式传入时以它为已有摘要（执行层从会话恢复时用）。"""
+    graph = None
+    try:
+        graph = _build_graph()
+    except harness.RunControlError:
+        raise
+    except Exception as e:
+        ctx = harness.get_run_context()
+        if ctx is not None and ctx.call_count > 0:
+            raise
+        print(f"[run] LangGraph 不可用，顺序执行：{e}")
     kept, dropped = memory.normalize_history(history)
     with harness.node("memory"):
-        history_summary = memory.append_summary("", dropped, llm_call=_call_llm)
+        summary = memory.append_summary(history_summary or "", dropped,
+                                        llm_call=_call_llm)
     history = kept
     retrieval_query = _build_retrieval_query(query, history)
-    initial = _initial_state(query, history, history_summary, retrieval_query,
+    initial = _initial_state(query, history, summary, retrieval_query,
                              use_pubmed=use_pubmed, offline=offline,
                              allowed_tools=allowed_tools,
                              forbidden_tools=forbidden_tools)
-    try:
-        with tool_permission_context(offline=offline, allowed_tools=allowed_tools,
-                                     forbidden_tools=forbidden_tools):
-            result = _build_graph().invoke(initial)
-    except Exception as e:
-        print(f"[run] LangGraph 不可用，顺序执行：{e}")
-        with tool_permission_context(offline=offline, allowed_tools=allowed_tools,
-                                     forbidden_tools=forbidden_tools):
+    with tool_permission_context(offline=offline, allowed_tools=allowed_tools,
+                                 forbidden_tools=forbidden_tools):
+        if graph is not None:
+            result = graph.invoke(initial)
+        else:
             result = _run_sequential(initial)
     elapsed_ms = ((time.monotonic() - started_at) * 1000
                   if started_at is not None else None)
@@ -1548,25 +1655,33 @@ def _run_with_graph(query: str, history=None, use_pubmed: bool = True,
 
 def run(query: str, history=None, thread_id=None, use_pubmed: bool = True,
         request_id: str = None, offline: bool = False, allowed_tools=None,
-        forbidden_tools=None) -> dict:
-    """问答入口（Harness 包装，3.1 + 3.4）：每次问答生成一个 request_id，
-    建一个 TokenBudget，全程挂在 ContextVar 上，_call_llm 每次调用都
-    记耗时和 Token；开始和结束各记一条统一日志（request_id + 耗时 +
-    累计 Token + 最终状态），一次问答的日志能用 request_id 串起来。
-    request_id 不给就新生成一个；真正的问答逻辑在 _run_inner。
-    offline/allowed_tools/forbidden_tools 是本轮统一工具权限（默认不改变
-    普通产品行为；评测显式传 offline=True 并禁用出网工具）。"""
-    rid = request_id or harness.new_request_id()
-    budget = harness.TokenBudget()
+        forbidden_tools=None, run_context=None, history_summary=None) -> dict:
+    """问答入口（Harness 包装）：统一运行上下文（S2）全程挂在
+    ContextVar 上——request_id、截止时间、调用预算、取消状态、会话
+    版本、事件出口都在 run_context 里；不传时新建一份无截止的上下文
+    （直调/评测旧行为：不限时，但调用预算与取消检查点照样生效）。
+    普通 /ask 与 SSE 由执行层传入同一份上下文、共用一份执行结果。
+    offline/allowed_tools/forbidden_tools 是本轮统一工具权限（默认不
+    改变普通产品行为；评测显式传 offline=True 并禁用出网工具）。"""
+    ctx = run_context
+    rid = request_id or (ctx.request_id if ctx is not None else None) \
+        or harness.new_request_id()
+    if ctx is None:
+        ctx = harness.RunContext(rid, session_id=thread_id or "")
+    budget = ctx.token_budget or harness.TokenBudget()
+    ctx.token_budget = budget
     timer = harness.Timer()
     harness.log_event(rid, "run", "问答开始")
-    token = harness.set_request_context(rid, budget)
+    token = harness.set_request_context(rid, budget, run_context=ctx)
     result = {}
     try:
+        ctx.checkpoint(where="run:start")
         result = _run_inner(query, history, thread_id, use_pubmed,
                             offline=offline, allowed_tools=allowed_tools,
                             forbidden_tools=forbidden_tools, request_id=rid,
-                            started_at=time.monotonic())
+                            started_at=time.monotonic(),
+                            history_summary=history_summary)
+        ctx.checkpoint(where="run:done")
     finally:
         harness.reset_request_context(token)
         harness.log_event(rid, "run",
@@ -1577,21 +1692,23 @@ def run(query: str, history=None, thread_id=None, use_pubmed: bool = True,
 
 def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True,
                offline: bool = False, allowed_tools=None, forbidden_tools=None,
-               request_id: str = None, started_at=None) -> dict:
+               request_id: str = None, started_at=None,
+               history_summary=None) -> dict:
     """问答入口。history 可选，不传就是原来的单轮问答；
     传了就是多轮：最近 6 轮进 prompt，追问拼上文去检索。
     thread_id 可选：传了就用 SQLite checkpointer 把这轮对话存下来，
     下次只传 query + thread_id（history 不传）就能接着聊——history
     会从 checkpointer 里恢复；不传就是原来的无状态问答。
-    checkpointer 出问题时退回无持久化的图（会话不保存，但问答照常）。
-    use_pubmed：本轮是否允许调 PubMed（默认 True）。评测传 False——
-    28 道题测的是本地 RAG，PubMed 是外部服务：应拒答题本地没证据，
-    按触发规则会走 PubMed，数字会被外部服务带偏、还不可复现；
-    PubMed 能力由 tests/test_pubmed.py 的 mock 测试 + 一次真跑验收，
-    不走 28 道题。"""
+    S2 回退收窄：checkpointer 只在执行前初始化失败（还没调用模型/
+    工具）时退回无持久化；已派发调用后失败直接上抛，不从头重跑。
+    history_summary 显式传入时用它作已有摘要（执行层恢复会话时透传，
+    避免 staging 线程读不到 canonical 摘要而丢失长历史压缩结果）。
+    use_pubmed：本轮是否允许调 PubMed（默认 True）。评测传 False。"""
     if thread_id:
         cm = _get_checkpointer_cm()
         if cm is not None:
+            ctx = harness.get_run_context()
+            calls_before = ctx.call_count if ctx is not None else 0
             try:
                 with cm as checkpointer:
                     graph = _build_graph(checkpointer)
@@ -1600,18 +1717,22 @@ def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True
                         # 没传 history：从 checkpointer 里恢复上一轮的（历史 + 摘要一起恢复）
                         history = _restore_history(graph, config)
                         existing_summary = _restore_history_summary(graph, config)
+                    elif history_summary is not None:
+                        existing_summary = history_summary
                     else:
                         # 传了 history：用传来的，摘要从传入的历史现算（不用库里的）
                         existing_summary = ""
                     kept, dropped = memory.normalize_history(history)
                     with harness.node("memory"):
-                        history_summary = memory.append_summary(existing_summary, dropped, llm_call=_call_llm)
+                        summary = memory.append_summary(existing_summary, dropped,
+                                                        llm_call=_call_llm)
                     history = kept
                     retrieval_query = _build_retrieval_query(query, history)
                     initial = _initial_state(
-                        query, history, history_summary, retrieval_query,
+                        query, history, summary, retrieval_query,
                         use_pubmed=use_pubmed, offline=offline,
-                        allowed_tools=allowed_tools, forbidden_tools=forbidden_tools)
+                        allowed_tools=allowed_tools,
+                        forbidden_tools=forbidden_tools)
                     with tool_permission_context(
                             offline=offline, allowed_tools=allowed_tools,
                             forbidden_tools=forbidden_tools):
@@ -1620,9 +1741,15 @@ def _run_inner(query: str, history=None, thread_id=None, use_pubmed: bool = True
                                   if started_at is not None else None)
                     return _to_response(result, request_id=request_id,
                                         elapsed_ms=elapsed_ms)
+            except harness.RunControlError:
+                raise
             except Exception as e:
+                if ctx is not None and ctx.call_count > calls_before:
+                    # 已调用模型/工具：不得退回无持久化从头再跑
+                    raise
                 print(f"[run] checkpointer 不可用，退回无持久化：{e}")
     return _run_with_graph(query, history, use_pubmed=use_pubmed, offline=offline,
                            allowed_tools=allowed_tools,
                            forbidden_tools=forbidden_tools,
-                           request_id=request_id, started_at=started_at)
+                           request_id=request_id, started_at=started_at,
+                           history_summary=history_summary)

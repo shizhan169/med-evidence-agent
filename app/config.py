@@ -113,3 +113,60 @@ PUBMED_TOP_K = 10
 # 再重排，取前 10 篇给回答员。VM 真跑：取 30 篇约 8 秒，池子里有 CentileBrain
 #（2024）和 Brain Morphometry Normative Modeling（2024）这类直接相关的
 PUBMED_CANDIDATE_K = 30
+
+
+# ---- S2 执行与取消 / 事件契约开关（离线实施，默认不改变 B1 旧客户端）----
+# MEDEV_S2_ASYNC：有界执行器 + 准入控制 + 取消/会话串行/幂等。默认开；
+#   关掉（false）走 B1 兼容路径（同步 run_with_timeout），用于回退复测。
+# MEDEV_S2_PROGRESS：SSE 进度事件。未设置 = opt-in（请求带
+#   progress_events=true 或 Streamlit 才发 started/planning/...，旧客户端
+#   只收到 token/done/error，契约不变）；true = 所有流式请求都发；
+#   false = 强制关（回退），请求要求也不发。
+# 其余为容量/节奏参数，全部可由环境变量调，测试里用小值验证。
+def s2_async_enabled():
+    return _env_bool("MEDEV_S2_ASYNC", True)
+
+
+def s2_progress_mode():
+    raw = os.getenv("MEDEV_S2_PROGRESS")
+    if raw is None or raw.strip() == "":
+        return "opt-in"
+    return "on" if raw.strip().lower() in ("true", "1", "yes", "on") else "off"
+
+
+def _env_int(name, default, minimum=0):
+    try:
+        return max(minimum, int(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+def _env_float(name, default, minimum=0.0):
+    try:
+        return max(minimum, float(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+def s2_max_concurrent():
+    """同时真正执行的问答数上限（有界执行器 worker 数）。"""
+    return _env_int("MEDEV_MAX_CONCURRENT", 4, minimum=1)
+
+
+def s2_max_queue():
+    """执行器外允许排队的已受理请求数；再超直接 429，不无界排队。"""
+    return _env_int("MEDEV_MAX_QUEUE", 8, minimum=0)
+
+
+def s2_retry_after_seconds():
+    return _env_int("MEDEV_RETRY_AFTER_SECONDS", 2, minimum=1)
+
+
+def s2_heartbeat_seconds():
+    """SSE 无进度时的保活间隔（计划书建议 15 秒）；测试可调小。"""
+    return _env_float("MEDEV_SSE_HEARTBEAT_SECONDS", 15.0, minimum=0.01)
+
+
+def s2_max_calls_per_run():
+    """单次问答 LLM+工具调用总预算（每次派发前检查，取消/超预算不再派发）。"""
+    return _env_int("MEDEV_MAX_CALLS_PER_RUN", 64, minimum=1)

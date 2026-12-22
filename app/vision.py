@@ -190,6 +190,8 @@ def _default_vlm_call(image_bytes, prompt_text):
     from .tools import assert_tool_allowed
 
     assert_tool_allowed("chart_read")
+    from . import harness as _harness
+    _harness.checkpoint(where="tool:chart_read")  # S2：派发前查取消/截止
     api_key = get_vlm_api_key()
     if not api_key:
         raise RuntimeError("没有 API key，无法调用 VLM")

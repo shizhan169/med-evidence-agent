@@ -19,6 +19,7 @@ import concurrent.futures
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -59,8 +60,39 @@ class HarnessError(Exception):
     """Harness 层的异常基类。"""
 
 
-class HarnessTimeout(HarnessError):
-    """执行超时（run_with_timeout 抛）。"""
+class RunControlError(BaseException):
+    """运行控制异常（取消/截止/预算）：继承 BaseException 是刻意的。
+
+    各节点对 LLM/工具失败有大量 `except Exception` 降级分支（分类失败
+    退回简单问答、回答失败给占位草稿等）。取消/超时/预算耗尽不是
+    “某个调用失败”，不能被这些降级分支吞掉后继续派发新调用——和
+    asyncio.CancelledError 同理，用 BaseException 穿透 except Exception，
+    只在执行层（main/execution）被显式捕获并转成终态。
+    """
+
+    error_code = "run_control_error"
+
+    def __init__(self, message="", reason=""):
+        super().__init__(message or self.error_code)
+        self.reason = reason or self.error_code
+
+
+class HarnessTimeout(RunControlError):
+    """执行超时（run_with_timeout / 截止时间检查点抛）。"""
+
+    error_code = "timeout"
+
+
+class RunCancelled(RunControlError):
+    """用户停止 / 连接断开 / 会话清空导致的取消。"""
+
+    error_code = "cancelled"
+
+
+class CallBudgetExceeded(RunControlError):
+    """单次问答调用预算耗尽，不再派发新调用。"""
+
+    error_code = "budget_exceeded"
 
 
 def new_request_id() -> str:
@@ -72,26 +104,30 @@ def new_request_id() -> str:
 _current_request_id = None
 _current_budget = None
 _current_node = None
+_current_run_context = None
 try:
     from contextvars import ContextVar
 
     _current_request_id = ContextVar("medevidence_request_id", default=None)
     _current_budget = ContextVar("medevidence_token_budget", default=None)
     _current_node = ContextVar("medevidence_node", default=None)
+    _current_run_context = ContextVar("medevidence_run_context", default=None)
 except Exception:
     _current_request_id = None
     _current_budget = None
     _current_node = None
+    _current_run_context = None
 
 
-def set_request_context(request_id: str, budget=None):
-    """把 request_id 和 TokenBudget 挂到当前上下文（run() 里调），
-    返回 token，调用方在 finally 里用 reset_request_context 还原。"""
+def set_request_context(request_id: str, budget=None, run_context=None):
+    """把 request_id、TokenBudget 和统一运行上下文挂到当前上下文
+    （run() 里调），返回 token，调用方在 finally 里还原。"""
     if _current_request_id is None:
         return None
     t1 = _current_request_id.set(request_id)
     t2 = _current_budget.set(budget)
-    return (t1, t2)
+    t3 = _current_run_context.set(run_context)
+    return (t1, t2, t3)
 
 
 def reset_request_context(token) -> None:
@@ -99,6 +135,13 @@ def reset_request_context(token) -> None:
         return
     _current_request_id.reset(token[0])
     _current_budget.reset(token[1])
+    if len(token) > 2:
+        _current_run_context.reset(token[2])
+
+
+def get_run_context():
+    """当前问答的统一运行上下文（RunContext），没有时 None。"""
+    return _current_run_context.get() if _current_run_context is not None else None
 
 
 def get_request_id():
@@ -210,6 +253,7 @@ class TokenBudget:
     def __init__(self, max_tokens: int = MAX_TOKENS_PER_RUN):
         self.max_tokens = max_tokens
         self.used = 0
+        self._lock = threading.Lock()
 
     @property
     def remaining(self) -> int:
@@ -222,10 +266,176 @@ class TokenBudget:
         return self.consume_tokens(estimate_tokens(text))
 
     def consume_tokens(self, n: int) -> bool:
-        if self.used + n > self.max_tokens:
-            return False
-        self.used += n
-        return True
+        with self._lock:
+            if self.used + n > self.max_tokens:
+                return False
+            self.used += n
+            return True
+
+
+
+# ---- S2 统一运行上下文 ----
+# 一次问答一份 RunContext：request_id、截止时间、调用预算、取消状态、
+# 会话版本、幂等键、事件出口。普通 /ask 与 SSE 共用同一份执行结果，
+# 区别只在事件出口（/ask 收集后丢弃进度，SSE 逐条推给客户端）。
+# 取消是协作式的：只在可控边界（每次 LLM/工具派发前、每个图节点前后）
+# 检查；正在跑的同步推理不强杀，占用原配额直到退出，迟到结果由执行层
+# 丢弃、不追加历史。事件只带阶段/工具名/状态/耗时，永不带私有推理、
+# 密钥、完整 Prompt 或原始异常（由 emit 的字段白名单保证，见 execution）。
+_PROGRESS_TYPES = {
+    "started", "planning", "retrieving", "tool_started", "tool_finished",
+    "verifying", "retrying", "heartbeat",
+}
+_STAGE_BY_TYPE = {
+    "started": "accepted", "planning": "planning", "retrieving": "retrieving",
+    "tool_started": "tool", "tool_finished": "tool", "verifying": "verifying",
+    "retrying": "verifying", "heartbeat": "heartbeat", "token": "answering",
+    "done": "done", "error": "error",
+}
+
+
+class RunContext:
+    """一次问答的统一运行上下文（线程安全：事件可从 worker 线程发出，
+    取消可从 HTTP 线程触发）。"""
+
+    def __init__(self, request_id, timeout_seconds=None, max_calls=None,
+                 token_budget=None, session_id="", session_version=None,
+                 idempotency_key="", progress_enabled=False, event_sink=None):
+        self.request_id = request_id
+        self.timeout_seconds = timeout_seconds
+        self.started_at = time.monotonic()
+        self.deadline = (self.started_at + timeout_seconds
+                         if timeout_seconds and timeout_seconds > 0 else None)
+        if max_calls is None:
+            from .config import s2_max_calls_per_run
+            max_calls = s2_max_calls_per_run()
+        self.max_calls = max_calls
+        self.token_budget = token_budget
+        self.session_id = session_id or ""
+        self.session_version = session_version
+        self.idempotency_key = idempotency_key or ""
+        self.progress_enabled = bool(progress_enabled)
+        self._event_sink = event_sink
+        self._cancel_event = threading.Event()
+        self.cancel_reason = ""
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._call_count = 0
+        self._calls_by_kind = {}
+        self._stage = "accepted"
+        self._last_progress_type = ""
+        self._terminal_type = ""
+        self.events = []  # 无 sink 时收集（/ask 与测试用）
+
+    # -- 取消 / 截止 --
+    def cancel(self, reason="cancelled") -> bool:
+        """请求取消；只有第一次生效（原因以第一次为准），返回是否首次。"""
+        with self._lock:
+            if self._cancel_event.is_set():
+                return False
+            self.cancel_reason = reason
+            self._cancel_event.set()
+            return True
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def remaining_seconds(self):
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline - time.monotonic())
+
+    def checkpoint(self, where=""):
+        """可控边界检查：已取消抛 RunCancelled，过了截止抛 HarnessTimeout。
+        每次调用/重试派发前、每个图节点前后都调这里。"""
+        if self._cancel_event.is_set():
+            raise RunCancelled(f"请求已取消（{self.cancel_reason}）",
+                               reason=self.cancel_reason)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.cancel("timeout")
+            raise HarnessTimeout(
+                f"执行超时（超过 {self.timeout_seconds} 秒）", reason="timeout")
+
+    # -- 调用预算：派发前预留，一次派发只扣一次 --
+    def reserve_call(self, kind="call") -> int:
+        """派发一次 LLM/工具调用前预留预算。先查取消/截止（不扣），
+        再扣一次；超预算抛 CallBudgetExceeded 且不扣。重试是新派发，
+        重新走这里——总截止不变、预算不重复扣同一派发。"""
+        self.checkpoint(where=f"reserve:{kind}")
+        with self._lock:
+            if self._call_count >= self.max_calls:
+                raise CallBudgetExceeded(
+                    f"调用预算耗尽（上限 {self.max_calls} 次）", reason="budget")
+            self._call_count += 1
+            self._calls_by_kind[kind] = self._calls_by_kind.get(kind, 0) + 1
+            return self._call_count
+
+    @property
+    def call_count(self) -> int:
+        with self._lock:
+            return self._call_count
+
+    @property
+    def calls_by_kind(self) -> dict:
+        with self._lock:
+            return dict(self._calls_by_kind)
+
+    # -- 事件：单调序号 + 阶段 + 终态唯一 --
+    @property
+    def stage(self) -> str:
+        return self._stage
+
+    @property
+    def terminal_type(self) -> str:
+        return self._terminal_type
+
+    def emit(self, event_type, stage=None, **fields):
+        """发一条事件。进度事件在 progress_enabled=False 时抑制
+        （B1 兼容：旧客户端只收 token/done/error）；token/done/error
+        永远发。done/error 终态只发一次，后续终态直接丢弃返回 None。
+        字段由调用方按白名单给，这里再剔除明显敏感的键名兜底。"""
+        if event_type in _PROGRESS_TYPES and not self.progress_enabled:
+            return None
+        with self._lock:
+            if event_type in ("done", "error"):
+                if self._terminal_type:
+                    return None
+                self._terminal_type = event_type
+            self._seq += 1
+            seq = self._seq
+            self._stage = stage or _STAGE_BY_TYPE.get(event_type, self._stage)
+            if event_type in _PROGRESS_TYPES:
+                self._last_progress_type = event_type
+            event = {"type": event_type, "request_id": self.request_id,
+                     "seq": seq, "stage": self._stage}
+            for key, value in fields.items():
+                if key.lower() in ("prompt", "api_key", "apikey", "secret",
+                                   "token_key", "authorization", "reasoning",
+                                   "exception", "traceback"):
+                    continue
+                event[key] = value
+        if self._event_sink is not None:
+            self._event_sink(event)
+        else:
+            self.events.append(event)
+        return event
+
+    def emit_progress(self, event_type, **fields):
+        """发进度事件；与上一条进度同类型时去重（如 router/planner
+        都报 planning 只发一次），tool 事件带工具名不去重。"""
+        if event_type not in ("tool_started", "tool_finished", "heartbeat"):
+            with self._lock:
+                if self._last_progress_type == event_type:
+                    return None
+        return self.emit(event_type, **fields)
+
+
+def checkpoint(where=""):
+    """当前上下文的取消/截止检查点；无上下文时无操作（旧直调路径）。"""
+    ctx = get_run_context()
+    if ctx is not None:
+        ctx.checkpoint(where=where)
 
 
 def truncate_to_tokens(text: str, max_tokens: int) -> str:

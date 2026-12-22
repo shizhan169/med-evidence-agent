@@ -185,6 +185,8 @@ def search_pubmed(query: str, top_k: int = PUBMED_TOP_K, sort: str = "relevance"
     from .tools import assert_tool_allowed
 
     assert_tool_allowed("pubmed_search")
+    from . import harness as _harness
+    _harness.checkpoint(where="tool:pubmed_search")  # S2：派发前查取消/截止
     if not MCP_PUBMED_ENABLED:
         return []
     if not (query or "").strip():
