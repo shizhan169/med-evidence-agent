@@ -86,7 +86,13 @@ def test_field_completeness():
         assert q["primary_type"] in TYPES
         assert q["question"].strip()
         assert isinstance(q["answerable"], bool)
-        assert q["allowed_routes"] and q["required_tools"]
+        assert q["allowed_routes"]
+        # 图注可答题 local_search/chart_read 二选一，required_tools=[] 表示
+        # 至少其一（见 migration scoring_rules.chart_tools）；其余题必填
+        if q["id"] in ("F03", "F05"):  # 开发集图注可答二选一
+            assert q["required_tools"] == []
+        else:
+            assert q["required_tools"]
         assert "pubmed_search" in q["forbidden_tools"], q["id"]
         assert "pubmed" not in q["allowed_routes"], q["id"]
         assert q["review"]["status"] == "verified"
@@ -148,6 +154,14 @@ def test_chart_classification():
                 assert isinstance(ev["figure_page"], int)
         if q["review"]["chart_class"] == "must_read_figure":
             assert "chart_read" in q["required_tools"], q["id"]
+    # 开发集图表工具语义（第二复核 M8）：必读图只允许 chart_read 首分支；
+    # 图注可答 retriever/chart_read 二选一
+    for q in chart:
+        if q["review"]["chart_class"] == "must_read_figure":
+            assert q["allowed_routes"] == ["chart_read"], q["id"]
+        else:
+            assert q["allowed_routes"] == ["retriever", "chart_read"], q["id"]
+            assert q["required_tools"] == [], q["id"]
 
 
 def test_coverage_all_25_dev_papers():
@@ -171,6 +185,50 @@ def test_similarity_groups():
     assert "MT01" in json.dumps(MIGRATION["similarity_groups"],
                                  ensure_ascii=False)
     assert MIGRATION["mt01"]["disposition"].startswith("not_in_dev_50")
+    # 第二复核 M6：开发集内无单例组；迁移表组员与题库标注一致
+    groups = {}
+    for q in DEV:
+        if q["similarity_group"]:
+            groups.setdefault(q["similarity_group"], set()).add(q["id"])
+    assert all(len(members) >= 2 for members in groups.values()), groups
+    for name, members in MIGRATION["similarity_groups"].items():
+        dev_members = {m for m in members if m in by_id}
+        assert dev_members == groups.get(name, set()), name
+    # 跨题完全相同 quote 复用必须同 similarity_group（去重敏感性可计算）
+    quote_owners = {}
+    for q in DEV:
+        for ev in _all_evidence(q):
+            quote_owners.setdefault(ev["quote"], set()).add(q["id"])
+    for quote, owners in quote_owners.items():
+        if len(owners) > 1:
+            assert len({by_id[o]["similarity_group"] for o in owners}) == 1, \
+                (owners, quote[:60])
+
+
+def test_second_review_fix_invariants():
+    by_id = {q["id"]: q for q in DEV}
+    # F02 金标准：最慢为顶叶/边缘叶/枕叶近似并列，小脑不是最慢
+    f02 = {f["id"]: f["text"] for f in by_id["F02"]["required_facts"]}
+    assert "−0.65" in f02["F02-F1"]
+    assert "顶叶" in f02["F02-F2"] and "边缘叶/小脑" not in f02["F02-F2"]
+    # Q26 不再用无比较证据的最高级
+    assert "最明显" not in by_id["Q26"]["question"]
+    assert all("最明显" not in f["text"]
+               for f in by_id["Q26"]["required_facts"])
+    # Q27-F2 两个替代证据组（p1/p2 任一即可）
+    q27f2 = next(f for f in by_id["Q27"]["required_facts"]
+                 if f["id"] == "Q27-F2")
+    assert len(q27f2["evidence_groups"]) == 2
+    assert {g[0]["page"] for g in q27f2["evidence_groups"]} == {1, 2}
+    # 定性事实 units 显式标注，不再为 null
+    for q in DEV:
+        for fact in q["required_facts"]:
+            assert fact["units"], (q["id"], fact["id"])
+    # 评分等价/工具语义规则已写入迁移表
+    rules = MIGRATION["scoring_rules"]
+    for key in ("evidence_groups", "equivalent_page", "packed_facts",
+                "chart_tools", "similarity_dedup"):
+        assert rules[key], key
 
 
 def test_migration_table_consistency():

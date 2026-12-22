@@ -851,10 +851,27 @@
       "Q31"
     ],
     "approx_58000_reference": [
+      "Q25",
+      "Q26",
       "Q32"
     ],
     "approx_2500_2900_lifespan": [
-      "Q36"
+      "Q36",
+      "F05"
+    ],
+    "mfpr_plateau_transfer25_reuse": [
+      "Q13",
+      "Q27",
+      "Q34"
+    ],
+    "seidel_bnorm_definition_reuse": [
+      "Q14",
+      "Q33"
+    ],
+    "heterogeneity_deviation_reuse": [
+      "Q22",
+      "Q30",
+      "Q35"
     ]
   },
   "chart_classification": {
@@ -903,5 +920,18 @@
   },
   "evidence_method": "PyMuPDF 提取开发25篇PDF文本定位原句与PDF页码；图表题另渲染图页核对图号/面板/曲线。quote 为原文短句/片段，自动测试做归一化子串校验（忽略大小写、标点、空白与连字）。",
   "heldout_boundary": "未读取旧冻结题，未用5篇留出论文内容出开发题；开发题证据 source 全部属于 dev.txt 的25篇，自动测试断言之。",
-  "history": "旧题不删除（移出6题在 special_regression_v3.jsonl）、历史成绩不改写；本文件只记录迁移关系。"
+  "history": "旧题不删除（移出6题在 special_regression_v3.jsonl）、历史成绩不改写；本文件只记录迁移关系。",
+  "scoring_rules": {
+    "evidence_groups": "evidence_groups 为替代证据 OR 组：任一组内全部证据（source+page）被正文引用即覆盖该事实；组内多条 quote 为同一事实的共同锚点（AND）。",
+    "equivalent_page": "同一论文同一事实在摘要与正文重复出现时，引用等价页可接受，但须留裁定记录（题号/事实ID/引用页/等价依据）；确定性评分器按标注页判定，未标注等价页先记 needs_review 人工裁定，不直接判覆盖失败。已核实的替代页已写成 OR 组（如 Q27-F2 p1/p2、Q14/Q33/Q15 的 Seidel p1/p2）。",
+    "packed_facts": "仍打包的多子事实必答（如 Q11、Q25-F1、Q27-F1、Q28）按子项部分判定：答对部分子项记 partial 并注明缺失子项，不整题判错；容差只作用于标注的子项（如 Q02 ±0.1 仅峰值年龄）。",
+    "chart_tools": "must_read_figure（F02/F06）：allowed_routes 仅 chart_read，required_tools=[chart_read]，local_search 可作辅助不扣分，pubmed_search 禁用。caption_answerable（F03/F05）：retriever/local_search 与 chart_read 二选一均可，required_tools=[] 表示二者至少其一（评分器只查禁用工具，至少其一由路由判定与裁定记录核对），pubmed_search 禁用。",
+    "similarity_dedup": "similarity_group 为同组重复/近重复事实标记：报告主结果外应做去重敏感性（每组只保留一题重算），组员见 similarity_groups；开发集内无单例组。",
+    "quote_extraction_form": "个别 quote 为 PDF 抽取形态（软连字符 early-stage、等号字形 N 5 491、58, 836 空格）；校验器归一化忽略大小写/标点/空白/连字，视觉原文已核对。"
+  },
+  "second_review_fix": {
+    "basis": "dev-second-review（30通过/15需修/5阻断）：修复 B1-B5 与 M1-M8 可确定项，T4 units 定性标注、T1/T2 写入 scoring_rules；T3（R05/R10 路由）保留预标待确认。",
+    "structure_unchanged": "50题 28/8/4/10、稳定ID、25篇覆盖不变；必答事实 72→79（Q04/Q06 四表型拆分、Q09 分段拆分），证据条目 81→122。",
+    "f02_gold": "F02-F1 颞叶约 −0.65%/年；F02-F2 改为顶叶/边缘叶/枕叶近似并列约 −0.3%/年（删小脑，小脑约 −0.5%/年为第二快），题面改称各结构。"
+  }
 }

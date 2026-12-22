@@ -46,8 +46,9 @@
   "question_bank": {
     "dev": 50,
     "special_regression": 6,
-    "dev_sha256": "9c45416a703fdd77d4a5b2c6ff13b92fc97294c1664d85a60f473e2de2181e6c",
-    "migration_sha256": "ac126cfa6329f5cb85410c83de5a4442ec5f6c54b7c3cb0789a1ae2c25574b11"
+    "dev_sha256": "c03aa89c99c2088bbb90d31abd92fd6644093f9c64518459c2c9f925488aa712",
+    "migration_sha256": "ebedd1d54105ffd0e674eabe08dbc2c30c5020a1fe9ad913eb59defc884540f7",
+    "second_review_fix": "dev 50 second-review B1-B5/M1-M8 fixes applied after B1 candidate; facts 79, evidence 122; hashes above are post-fix, historical B1 test counts unchanged"
   },
   "frozen_sealed": {
     "count": 20,
@@ -61,8 +62,9 @@
       "caption_locator": 1,
       "must_read_image": 1
     },
-    "manifest_sha256": "1fcc4f5eac82903552c93513177c001d43286790bc59762154b36344029730f7",
-    "frozen_file_sha256": "72db319634cd56c0054fc07934984b736148b49929a06c4337271dceeda80661",
+    "manifest_sha256": "48ff78db0ee080c58430ede71e23a7e8e440e4ebbe8b9ad14c7ccb1ab09cd2c5",
+    "frozen_file_sha256": "f257061c3b4fb024b3466227e9b362be8c7900c343bbd711524f67a88029f27d",
+    "second_review": "isolated second review PASS_AFTER_FIXES 20/20 resealed; hashes above are post-fix; contents not read by coordinator",
     "location": "outside repo, controlled directory; contents not in repo/CI/index/prompts"
   },
   "tests": {
