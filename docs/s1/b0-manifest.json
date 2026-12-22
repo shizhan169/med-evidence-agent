@@ -453,5 +453,70 @@
       "61/63"
     ],
     "note": "50+20 and thresholds are v3 plan targets to build/verify in S1-S5."
+  },
+  "s1_completion": {
+    "run_id": "20261222-s1-complete-2355",
+    "report": "~/workspace/med-evidence-agent-private/reports/S1/20261222-s1-complete-2355/report.md",
+    "embedding_model": {
+      "source": "ModelScope BAAI/bge-m3 master",
+      "files": 15,
+      "bytes": 2295437517,
+      "pytorch_model_bin_sha256": "b5e0ce3470abf5ef3831aa1bd5553b486803e83251590ab7ff35a117cf6aad38",
+      "dim": 1024,
+      "location": "candidate worktree models/bge-m3 (gitignored, not committed)"
+    },
+    "index": {
+      "store": "isolated private chroma (not main store)",
+      "store_count": 5085,
+      "expected": 5085,
+      "pdfs": 30,
+      "chunks": 5085,
+      "unique_ids": 5085,
+      "figure_labels": 173,
+      "table_labels": 36,
+      "caption_chunks": 284,
+      "chunk_size": 800,
+      "chunk_overlap": 300,
+      "embeddings_sha256": "54623d34619540c59a90be34370491e7775534bf56ce7b6f8a1296ecdd922bac",
+      "ids_sha256": "8a88710b65278f52dcee4f009286e166a6256f5ff87100fd8ea0cd2b4e031a07",
+      "precision_note": "index embeddings bf16 autocast CPU CLS+L2; fp32-vs-bf16 cosine benchmark 0.99996668; query embedding production SentenceTransformer fp32"
+    },
+    "e01_e04_full": {
+      "questions": "Q01-Q23 old dev text subset",
+      "anchors": 25,
+      "E01_anchor_present": "20/25",
+      "E02_anchor_present": "23/25",
+      "E03_anchor_present": "21/25",
+      "E04_anchor_present": "23/25",
+      "E03_vs_E01": "rescued 3 harmed 2 net +1",
+      "E04_vs_E02": "rescued 0 harmed 0 net 0",
+      "E02_vs_E01": "rescued 3 harmed 0 net +3",
+      "E04_vs_E03": "rescued 2 harmed 0 net +2",
+      "rerank_pairs": 405,
+      "truncated_over_512": 14
+    },
+    "second_review": {
+      "dev": "30 pass/15 fix/5 blocked -> fixes applied, targeted re-review PASS_WITH_NOTES (M9 report wording, T3 routing prelabel pending)",
+      "frozen": "PASS_AFTER_FIXES 20/20 resealed, frozen sha256 f257061c3b4fb024b3466227e9b362be8c7900c343bbd711524f67a88029f27d"
+    },
+    "tests": {
+      "command": "~/.medtest-venv/bin/python -m pytest -q",
+      "result": "493 passed, 2 warnings, 0 skipped, exit 0"
+    },
+    "b0_b1_formal": {
+      "status": "BLOCKED",
+      "reason": "no usable LLM API key in env/.env/Secure Vault (dashscope.aliyuncs.com empty); authorized but credential not provided via secure entry",
+      "llm_http_attempts": 0,
+      "tokens": 0,
+      "cost": 0,
+      "cap": 300,
+      "runner": "private run_b0b1.py prepared with counting interceptor, max_retries=0, outer PubMed/VLM cut, store-count preflight"
+    },
+    "real_calls": {
+      "llm": 0,
+      "qwen_vl": 0,
+      "pubmed": 0
+    },
+    "conclusion": "BLOCKED - do not enter S2 until B0/B1 46-question formal comparison runs with a securely provided key"
   }
 }
