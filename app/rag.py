@@ -565,6 +565,128 @@ def _assemble_context(chunks: list, max_chars: int = MAX_CONTEXT_CHARS) -> list:
     return out
 
 
+def context_budget_chars() -> int:
+    """answerer 上下文总预算（字符）。默认与单次检索的组装上限
+    MAX_CONTEXT_CHARS 相同：Planner 多个子任务各检索一份再合并时，
+    总量也不许超过单篇路径的量级（2026-12-23 S3 子集实测：3 个子任务
+    合并 44 片段/约 2.9 万字符，Prompt 约 3.1 万字符，answerer 两次
+    120 秒超时；单篇 Prompt 约 1.3 万字符未超时）。
+    回退：MEDEV_CONTEXT_BUDGET_CHARS 设 0/负数关闭预算（回到旧行为），
+    或设更大值放宽。"""
+    import os
+    raw = os.getenv("MEDEV_CONTEXT_BUDGET_CHARS", "").strip()
+    if not raw:
+        return MAX_CONTEXT_CHARS
+    try:
+        return int(raw)
+    except ValueError:
+        return MAX_CONTEXT_CHARS
+
+
+def apply_context_budget(chunks: list, max_chars: int = None,
+                         query: str = "") -> list:
+    """把合并后的证据片段压进总预算，保留引用锚点、按相关性降级。
+
+    背景：单次 retrieve 有 _assemble_context 的 12000 字符上限，但
+    Planner 路径每个子任务各检索一份、executor 合并去重后没有总上限，
+    answerer 的 Token 估算预算（8000，英文约 4 字符/token）又约等于
+    3.2 万字符，拦不住 3.1 万字符的 Prompt。超时后整题 error，
+    比少给几条低相关证据更糟。
+
+    规则（总量未超限时原样返回，单篇默认路径行为不变）：
+    - 分组：优先按 chunk 的 subtask_id（executor 打标），没有则按
+      source 分组；组内名次 = 原顺序（融合排名 + 邻接在后）。
+    - 锚点优先：每组前 2 条非邻接片段必保；问题点名的论文再各保
+      第 1 条非邻接片段（跨篇事实常在点名论文的摘要页，子任务查询
+      泛化时它在组内排名靠后，只保子任务锚点会把整篇的入口砍掉）。
+      不点名的来源不保——无关来源太多，全保会把预算吃光。
+    - 其余按有效名次轮转：非邻接用组内名次；邻接片段是补主片段
+      下文的，名次按它在组内邻接序列中的位置 +2 惩罚——邻接头部
+      （补排名靠前主片段的）仍可竞争，尾部邻接先被砍。
+    - 贪心装入：装不下的跳过、继续试更小的，不像 _assemble_context
+      那样一超就 break（合并列表末尾常是最后一个子任务的证据，
+      break/从尾砍会整段丢掉一篇）。
+    - 返回保持原顺序，Prompt 里的引用锚点位置不变；state 里的
+      chunks 不动，核查仍按全部证据校验。
+    max_chars<=0 表示关闭预算，原样返回。"""
+    if max_chars is None:
+        max_chars = context_budget_chars()
+    chunks = list(chunks or [])
+    total = sum(len(c.get("text") or "") for c in chunks)
+    if max_chars <= 0 or total <= max_chars:
+        return chunks
+    use_subtask = any(c.get("subtask_id") for c in chunks)
+
+    def group_key(c):
+        return c.get("subtask_id") if use_subtask else c.get("source")
+
+    group_order = {}
+    meta = []  # (index, group_idx, effective_rank, is_adjacent, is_anchor)
+    named = set(_named_papers(
+        query, sorted({c.get("source") for c in chunks if c.get("source")})))
+    # 点名论文锚点取该篇页码最小的主片段（通常是摘要页，跨篇事实
+    # 多在此），不是合并列表里第一次出现的该篇片段
+    named_anchor_idx = {}
+    for i, c in enumerate(chunks):
+        if c.get("adjacent") or c.get("source") not in named:
+            continue
+        cur = named_anchor_idx.get(c["source"])
+        if cur is None or (c.get("page", 0), i) < (chunks[cur].get("page", 0), cur):
+            named_anchor_idx[c["source"]] = i
+    counters = {}
+    adj_counters = {}
+    for i, c in enumerate(chunks):
+        g = group_key(c)
+        if g not in group_order:
+            group_order[g] = len(group_order)
+        is_adj = bool(c.get("adjacent"))
+        if is_adj:
+            j = adj_counters.get(g, 0)
+            adj_counters[g] = j + 1
+            eff_rank = j + 2
+            tier = 2
+        else:
+            r = counters.get(g, 0)
+            counters[g] = r + 1
+            eff_rank = r
+            if r < 2:
+                tier = 0
+            elif named_anchor_idx.get(c.get("source")) == i:
+                tier = 1
+            else:
+                tier = 2
+        meta.append([i, group_order[g], eff_rank, is_adj, tier])
+    # 点名论文锚点的邻接伴随片段同层保留：跨篇事实的原句常跨 chunk
+    # 边界，只保主片段、砍掉下文，quote 仍拼不全（离线 Q32/Q35）。
+    for m in meta:
+        if m[0] not in named_anchor_idx.values() or m[3]:
+            continue
+        anchor = chunks[m[0]]
+        for other in meta:
+            c = chunks[other[0]]
+            if (other[3] and other[4] == 2
+                    and c.get("source") == anchor.get("source")
+                    and (c.get("chunk_start", 0)
+                         > anchor.get("chunk_start", 0)
+                         or c.get("page", 0) > anchor.get("page", 0))):
+                other[4] = 1
+                break
+    # 锚点层最先，其余按 (有效名次, 组序, 是否邻接) 轮转
+    priority = sorted(
+        meta,
+        key=lambda m: (m[4], m[2], m[1], 1 if m[3] else 0, m[0]),
+    )
+    kept_idx = set()
+    used = 0
+    for i, _g, _r, _adj, _anchor in priority:
+        n = len(chunks[i].get("text") or "")
+        if kept_idx and used + n > max_chars:
+            continue
+        kept_idx.add(i)
+        used += n
+    return [c for i, c in enumerate(chunks) if i in kept_idx]
+
+
 def _drop_ids(chunks: list) -> list:
     """内部 "id" 对外改名 "chunk_id"（S3.3 证据契约的片段 ID）；
     text / source / page 旧字段不变。"""
@@ -800,7 +922,10 @@ def _adjacent_chunks(collection, chunks: list, head: int = 5) -> list:
             out.append({"id": n["id"], "text": _strip_context(n["text"]),
                         "source": n["source"], "page": n["page"],
                         "chunk_start": n.get("chunk_start", 0),
-                        "type": n.get("type", "text")})
+                        "type": n.get("type", "text"),
+                        # 标记邻接补充片段：上下文预算超限时先砍它，
+                        # 不和融合命中的主片段同等优先（见 apply_context_budget）
+                        "adjacent": True})
             seen.add(n["id"])
     return out
 

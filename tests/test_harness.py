@@ -257,8 +257,9 @@ class _FakeCompletions:
 class _FakeOpenAI:
     instances = []
 
-    def __init__(self, api_key=None, base_url=None, timeout=None):
-        self.kwargs = {"api_key": api_key, "base_url": base_url, "timeout": timeout}
+    def __init__(self, api_key=None, base_url=None, timeout=None, max_retries=None):
+        self.kwargs = {"api_key": api_key, "base_url": base_url,
+                       "timeout": timeout, "max_retries": max_retries}
         _FakeOpenAI.instances.append(self)
         self.chat = type("C", (), {"completions": _FakeCompletions([])})()
 

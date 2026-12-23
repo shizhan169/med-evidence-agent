@@ -705,7 +705,10 @@ def executor_node(state: State):
             if result.get("success"):
                 data = result.get("data") or {}
                 if tool_name == "local_search":
-                    new_chunks = data.get("chunks") or []
+                    # 打子任务标：answerer 上下文预算按子任务轮转保锚点，
+                    # 否则合并列表前段（第一个子任务）会挤掉后面子任务的证据
+                    new_chunks = [{**c, "subtask_id": st.get("task_id", "")}
+                                  for c in (data.get("chunks") or [])]
                     chunks = _merge_chunks(chunks, new_chunks)
                     st["evidence_ids"] = [f"{c.get('source', '未知')} p.{c.get('page', '?')}" for c in new_chunks]
                     st["result"] = f"检索到 {len(new_chunks)} 个片段"
@@ -961,7 +964,11 @@ def _call_llm(prompt: str) -> str:
         ctx.reserve_call("llm")
     from openai import OpenAI
 
-    client = OpenAI(api_key=api_key, base_url=LLM_BASE_URL, timeout=harness.LLM_TIMEOUT_SECONDS)
+    # max_retries=0：SDK 默认自动重试会把一次 120 秒读超时放大成多次
+    # 串行等待，绕过 harness 的截止/预算语义；重试策略由节点显式决定
+    # （如 answerer 超时后缩减上下文重试一次），不在客户端层偷偷发生。
+    client = OpenAI(api_key=api_key, base_url=LLM_BASE_URL,
+                    timeout=harness.LLM_TIMEOUT_SECONDS, max_retries=0)
     if tracing_enabled():
         # LangSmith 追踪开着时，把这次 LLM 调用也记进 trace（能看到 prompt、
         # 返回、耗时）；langsmith 没装或包不上就用原 client，问答不受影响。
@@ -994,8 +1001,23 @@ def _call_llm(prompt: str) -> str:
     return text
 
 
+def _is_timeout_error(exc: Exception) -> bool:
+    """判断 LLM 调用失败是不是超时（决定要不要缩减上下文重试一次）。
+    OpenAI SDK 的 APITimeoutError、httpx 的 TimeoutException、内置
+    TimeoutError 都算；普通 API 错误（鉴权/参数/限流）不算——重试
+    只会重复付费或重复失败。"""
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return True
+    msg = str(exc).lower()
+    return "timed out" in msg or "timeout" in msg
+
+
 def answerer_node(state: State):
-    from .rag import build_prompt, build_pubmed_prompt
+    from .rag import (apply_context_budget, build_prompt, build_pubmed_prompt,
+                      context_budget_chars)
 
     # 1.4 压缩：prompt 用的历史不是 state["history"] 原样——历史超限时，
     # 只拼最近 2 轮完整内容 + 摘要（memory.prompt_history），较早轮次在摘要里；
@@ -1004,29 +1026,38 @@ def answerer_node(state: State):
         return {"draft": f"[系统故障] {state.get('error') or state['error_code']}"}
     prompt_hist = memory.prompt_history(state.get("history") or [], state.get("history_summary") or [])
     pubmed_results = state.get("pubmed_results") or []
+    degradations = list(state.get("degradations") or [])
     if pubmed_results:
         # PubMed 路径：只用 PubMed 返回的文章回答，本地片段不用——两种引用
         # 体系（PubMed PMID / 本地论文 p.页码）不混在一道答案里，核查也只认 PMID
-        prompt = build_pubmed_prompt(state["query"], pubmed_results, history=prompt_hist)
         reminder = PUBMED_RETRY_REMINDER
+
+        def make_prompt(_budget_chars):
+            return build_pubmed_prompt(state["query"], pubmed_results,
+                                       history=prompt_hist)
     elif state["chunks"]:
-        # Token 预算（3.4）：prompt 超上限时先丢最末尾的片段再重建，
-        # 至少留 1 条；还超就记一条日志、降级继续（核查员会兜底），
-        # 不直接拒答。state["chunks"] 本身不动，引用校验仍按全部证据来。
-        chunks_for_prompt = list(state["chunks"])
-        prompt = build_prompt(state["query"], chunks_for_prompt, history=prompt_hist)
-        while (len(chunks_for_prompt) > 1
-               and harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS):
-            chunks_for_prompt = chunks_for_prompt[:-1]
-            prompt = build_prompt(state["query"], chunks_for_prompt, history=prompt_hist)
-        if harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS:
-            harness.log_event(harness.get_request_id(), "answerer",
-                              "prompt 仍超 Token 预算，降级继续",
-                              tokens=harness.estimate_tokens(prompt))
         reminder = RETRY_REMINDER
+
+        def make_prompt(budget_chars):
+            # 上下文总预算（S3 跨篇修复）：Planner 多子任务合并的证据
+            # 先按子任务轮转保锚点压进预算（单篇总量本就 ≤12000，
+            # 不受影响）；再走原 Token 预算兜底。state["chunks"] 不动，
+            # 引用校验仍按全部证据来。
+            chunks_for_prompt = apply_context_budget(
+                list(state["chunks"]), max_chars=budget_chars,
+                query=state["query"])
+            p = build_prompt(state["query"], chunks_for_prompt,
+                             history=prompt_hist)
+            while (len(chunks_for_prompt) > 1
+                   and harness.estimate_tokens(p) > harness.MAX_PROMPT_TOKENS):
+                chunks_for_prompt = chunks_for_prompt[:-1]
+                p = build_prompt(state["query"], chunks_for_prompt,
+                                 history=prompt_hist)
+            return p
     else:
         return {"draft": REFUSAL}
     subtasks = state.get("subtasks") or []
+    sub_suffix = ""
     if subtasks:
         # 2.2 汇总缺口修法：规划任务的回答员必须覆盖全部子任务。
         # 原来 prompt 里只有问题和片段，没有子任务清单，回答员可能悄悄漏掉
@@ -1038,23 +1069,66 @@ def answerer_node(state: State):
             for st in subtasks if st.get("query")
         )
         if sub_lines:
-            prompt += (
+            sub_suffix = (
                 "\n\n注意：这是一个多步骤任务，答案必须覆盖以下全部子任务，"
                 "每个子任务至少引用一次它的证据，不要漏掉任何一个：\n" + sub_lines + "\n"
             )
     if state.get("retries", 0) > 0:
         # 重答：提醒模型只引用本次提供的依据，上一轮就是引用错了才回来的
-        prompt = prompt + reminder
+        sub_suffix += reminder
+    budget = context_budget_chars()
+    prompt = make_prompt(budget) + sub_suffix
+    if harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS:
+        harness.log_event(harness.get_request_id(), "answerer",
+                          "prompt 仍超 Token 预算，降级继续",
+                          tokens=harness.estimate_tokens(prompt))
+    if not pubmed_results and budget > 0:
+        kept = apply_context_budget(list(state["chunks"]), max_chars=budget,
+                             query=state["query"])
+        if len(kept) < len(state["chunks"]):
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "context_budget_trimmed",
+                f"证据 {len(state['chunks'])} 片段/"
+                f"{sum(len(c.get('text') or '') for c in state['chunks'])} 字符"
+                f" 压到 {len(kept)} 片段/"
+                f"{sum(len(c.get('text') or '') for c in kept)} 字符"
+                f"（预算 {budget}）")
     try:
         with harness.node("answerer"):
             draft = _call_llm(prompt)
     except Exception as e:
         print(f"[answerer] LLM 调用失败：{e}")
         draft = ""
+        # 超时有界降级：只重试一次，且本地路径把上下文预算减半重建
+        # Prompt（长上下文是超时的已知放大器；原样重试大概率再超时
+        # 一次、再付一遍）。非超时错误不重试。重试仍失败走原 error
+        # 语义（[待接 LLM] → verifier 判 error，不是 refused/partial）。
+        # 回退：MEDEV_ANSWERER_TIMEOUT_RETRY=off 关闭。
+        retry_enabled = os.getenv(
+            "MEDEV_ANSWERER_TIMEOUT_RETRY", "").strip().lower() not in (
+                "off", "0", "false", "no")
+        if _is_timeout_error(e) and retry_enabled:
+            reduced = max(4000, budget // 2) if budget > 0 else 6000
+            retry_prompt = make_prompt(reduced) + sub_suffix
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "answerer_timeout_retry",
+                f"首次超时（Prompt {len(prompt)} 字符），"
+                f"缩减上下文预算到 {reduced} 字符重试一次"
+                f"（Prompt {len(retry_prompt)} 字符）")
+            try:
+                with harness.node("answerer"):
+                    draft = _call_llm(retry_prompt)
+                prompt = retry_prompt
+            except Exception as e2:
+                print(f"[answerer] 缩减重试仍失败：{e2}")
+                draft = ""
     if not draft:
         # 无 key 或调用失败：不编造答案，明确告诉用户只生成了 prompt
-        return {"draft": f"[待接 LLM] 已生成 Prompt（{len(prompt)} 字符），请在 .env 填入 QWEN_API_KEY 或 DEEPSEEK_API_KEY 后重试。"}
-    return {"draft": draft}
+        return {"draft": f"[待接 LLM] 已生成 Prompt（{len(prompt)} 字符），请在 .env 填入 QWEN_API_KEY 或 DEEPSEEK_API_KEY 后重试。",
+                "degradations": degradations}
+    return {"draft": draft, "degradations": degradations}
 
 
 def _append_turn_to_history(state: State, final: str) -> dict:
@@ -1274,6 +1348,39 @@ def _verification_failed(state: State, reason: str, failures, retry_target="answ
             **_append_turn_to_history(state, REFUSAL)}
 
 
+# 内容拒答判定（R06 类修复）：模型常在拒答句后加解释和引用
+# （“根据现有文献无法回答。现有片段仅提到…未提供…[来源：…]。”），
+# 旧逻辑只认 draft == REFUSAL 全等，这类正文拒答带真实引用就一路
+# 通过引用核查被判 verified。判定按分段做：每段要么是拒答句、要么
+# 是“片段缺什么”的说明，全部如此才算整题拒答；只要有一段给出
+# 实质内容（哪怕另一段拒答），就不算——那是部分回答，走原有
+# verified/partial 逻辑，不能误判成 refused。
+_REFUSAL_LACK_RE = re.compile(
+    r"无法回答|未提供|未包含|未给出|没有提供|未提及|未报告|未说明|"
+    r"仅提到|仅提及|仅说明|仅给出|仅报告|仅出现|仅以|不包含|无相关|没有相关")
+
+
+def _is_content_refusal(draft: str) -> bool:
+    text = (draft or "").strip()
+    if not text:
+        return False
+    if text == REFUSAL:
+        return True
+    # 去掉引用标记后按行/句分段；子任务标签（S1：、- 患者组：）不算内容
+    text = re.sub(r"\[来源：[^\]]*\]", "", text)
+    segments = []
+    for part in re.split(r"[\n。；;]+", text):
+        seg = part.strip(" \t-•·")
+        seg = re.sub(r"^(S\d+|子任务\s*\d+)\s*[:：]\s*", "", seg)
+        if seg:
+            segments.append(seg)
+    if not segments:
+        return False
+    if not any("无法回答" in s for s in segments):
+        return False
+    return all(_REFUSAL_LACK_RE.search(s) for s in segments)
+
+
 def verifier_node(state: State):
     """核查员（1.5）：引用存在性 + 子任务证据逐项核查 + 失败归因。
     顺序：终态（拒答/LLM 异常/无证据）→ 引用核查 → 子任务核查 → 定论。
@@ -1297,8 +1404,9 @@ def verifier_node(state: State):
                 "retry": False, "retry_target": "", "verify_failures": failures,
                 "error": state.get("error") or draft,
                 "error_code": state.get("error_code") or "dependency_error"}
-    if draft == REFUSAL:
-        # 回答员主动拒答：正确收尾，不是失败
+    if _is_content_refusal(draft):
+        # 回答员主动拒答（含拒答句后带解释/引用的写法，R06 类）：
+        # 正确收尾，不是失败；正文原样保留，解释对用户有用
         return {"final": draft, "answer_status": "refused", "retry": False,
                 "retry_target": "", "verify_failures": [],
                 **_append_turn_to_history(state, draft)}
