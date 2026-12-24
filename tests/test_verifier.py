@@ -300,6 +300,7 @@ def test_mixed_retries_respect_overall_cap(monkeypatch):
 def test_pubmed_doi_citation_accepted():
     # DOI 引用：DOI 在本次返回的摘要文字里 → 通过，不强制 PMID
     state = _base_state(
+        query="Spectral normative modeling 的 DOI 是什么？",
         pubmed_results=PUBMED_RESULTS,
         draft="Spectral normative modeling 见 DOI:10.1002/spectral.2025。",
         use_pubmed=True)
@@ -322,6 +323,7 @@ def test_pubmed_doi_citation_fabricated_blocked():
 def test_pubmed_abstract_citation_accepted():
     # 摘要引用：草稿原样引用了返回摘要的文字（连续 40 字以上）→ 通过，不强制 PMID
     state = _base_state(
+        query="请摘录 CentileBrain 摘要中介绍样本的原句。",
         pubmed_results=PUBMED_RESULTS,
         draft=("该框架的摘要说：We developed this framework with regional "
                "morphometric data from 37,407 healthy individuals aged 3-90 years."),

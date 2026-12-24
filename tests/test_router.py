@@ -188,6 +188,9 @@ def test_planning_branch_goes_through_planner(monkeypatch):
     # 不再临时直通 retriever。假 LLM 按 prompt 内容分发：规划器拆解、
     # 执行器选工具、回答员给答案各调一次。
     calls = {"n": 0, "planner": 0, "executor": 0}
+    rows = ["数据集：五篇论文分别使用甲、乙、丙、丁、戊队列",
+            "建模变量：前三篇使用体积，后两篇使用厚度"]
+    chunks = [{"text": "。".join(rows), "source": "comparison.pdf", "page": 1}]
 
     def fake_llm(prompt):
         calls["n"] += 1
@@ -199,9 +202,9 @@ def test_planning_branch_goes_through_planner(monkeypatch):
         if "选一个最合适的工具" in prompt:
             calls["executor"] += 1
             return '{"tool": "local_search", "params": {"query": "五篇纵向常模论文的数据集"}}'
-        return ANSWER
+        return "".join(row + " [来源：comparison.pdf p.1]。" for row in rows)
 
-    monkeypatch.setattr("app.rag.retrieve", lambda query, top_k=10, llm_call=None: CHUNKS)
+    monkeypatch.setattr("app.rag.retrieve", lambda query, top_k=10, llm_call=None: chunks)
     monkeypatch.setattr("app.agent._call_llm", fake_llm)
     result = agent.run("比较五篇纵向常模论文的数据集有什么不同")
     assert result["answer_status"] == "verified"

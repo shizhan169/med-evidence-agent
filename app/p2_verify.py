@@ -117,129 +117,174 @@ def _doc_matches_ref(doc_id, ref):
         not ref.get("year") or ref["year"] in key)
 
 
-def expected_units(query, subtasks, sent, degradations=None):
-    """核心单元：有子任务按子任务，否则按（文献 × 所问字段）。
+def _unit_doc_matches(doc_id, ref):
+    """按作者词边界和年份匹配，短姓不能命中另一论文的长姓。"""
+    if not _doc_matches_ref(doc_id, ref):
+        return False
+    parts = re.findall(r"[a-z0-9]+", unicodedata.normalize(
+        "NFKD", doc_id).encode("ascii", "ignore").decode().lower())
+    if ref.get("year") and ref["year"] not in parts:
+        return False
+    # 标准文件名 YYYY-作者-题名，作者可为连字符复姓。
+    starts = ([1] if parts and re.fullmatch(r"\d{4}", parts[0])
+              else range(len(parts)))
+    return any("".join(parts[i:i + n]) == ref["author"]
+               for i in starts for n in (1, 2, 3))
 
-    文献指代消歧不了时标 ambiguous，不把两篇结果拼成一篇。
-    """
-    units = []
-    if subtasks:
-        for st in subtasks:
-            doc = ""
-            for eid in st.get("evidence_ids") or []:
-                m = re.match(r"^(.*) p\.(\?|\d+)$", str(eid))
-                if m:
-                    doc = m.group(1)
-                    break
-            units.append({
-                "unit_id": st.get("task_id") or "",
-                "task_id": st.get("task_id") or "",
-                "field": "", "doc_id": doc,
-                "label": st.get("query") or st.get("task_id") or "",
-                "ambiguous": False, "comparison": False,
-            })
-        return units
+
+def _asked_fields(text):
+    """只消除有明确修饰关系的词。并列、独立问句仍保留各自的字段。"""
     from .p1_retrieval import parse_question
-    parsed = parse_question(query or "")
-    fields = [f["field"] for f in parsed["fields"]] or [""]
-    refs = parsed["paper_refs"]
-    sent_docs = list(dict.fromkeys(e["doc_id"] for e in sent or []
-                                   if e["doc_id"] != "PubMed"))
+    text = re.sub(r"作者(?=报告|指出|采用|提出|使用|描述|纳入)", "", text)
+    text = re.sub(r"(?<!哪些)(?<!什么)(?:数据集|研究对象)(?=中|共|纳入|有多少|的样本量)",
+                  "", text)
+    qualifiers = []
+    for modifier, pattern in (
+        ("基线", r"基线(?:时)?(?=样本量|人数|年龄|平均年龄|受试者数)"),
+        ("随访", r"随访(?:时|后|阶段)(?=的|有|共|男性|女性|受试者|样本|平均|纳入)"),
+        ("女性", r"女性(?=受试者|参与者|患者|样本|有多少|人数)"),
+        ("男性", r"男性(?=受试者|参与者|患者|样本|有多少|人数)"),
+    ):
+        if re.search(pattern, text):
+            qualifiers.append(modifier)
+            text = re.sub(pattern, "", text)
+    fields = [f["field"] for f in parse_question(text)["fields"]]
+    # 文献检索请求中的主题名词无需再单独回答方法。保留后接的明确追问。
+    if fields == ["method"] and re.fullmatch(
+            r"\s*(?:find\s+|list\s+|show\s+)?(?:the\s+)?(?:recent|new|latest)\s+"
+            r"(?:papers|literature|studies|publications)\s+(?:on|about)\s+"
+            r"[^:;？?。！\n]+\bmodels?\s*[?.]?\s*", text, re.I):
+        fields = []
+    if "method" not in fields and re.search(
+            r"(?:什么|哪种|哪些|何种)(?:统计|建模)?(?:方法|模型)|"
+            r"(?:方法|模型)(?:是|为|有)(?:什么|哪些|哪种)", text):
+        fields.append("method")
+    return fields, qualifiers
+
+
+def _question_scopes(text, refs):
+    """各篇独立提问用局部字段；共同提问的字段应用于每篇。"""
+    common = _asked_fields(text)
+    if len(refs) > 1:
+        starts = [text.find(ref["raw"]) for ref in refs] + [len(text)]
+        parts = [_asked_fields(text[i:j]) for i, j in zip(starts, starts[1:])]
+        if all(fs for fs, _ in parts) and not _asked_fields(text[:starts[0]])[0]:
+            return zip(refs, parts)
+    return [(ref, common) for ref in refs or [None]]
+
+
+def expected_units(query, subtasks, sent, degradations=None):
+    """文献与字段来自问题本身。检索命中顺序不能决定子问的文献归属。"""
+    from .p1_retrieval import parse_question
+    docs = list(dict.fromkeys(e["doc_id"] for e in sent or []
+                              if e["doc_id"] != "PubMed"))
     ambiguous_flag = any(d.get("kind") == "ambiguous_document"
                          for d in degradations or [])
-    if not refs:
-        for field in fields:
-            units.append({
-                "unit_id": f"field:{field}", "task_id": "",
-                "field": field, "doc_id": "",
-                "label": _FIELD_ZH.get(field, field),
-                "ambiguous": False,
-                "comparison": False,
-            })
-        return units
-    for ref in refs:
-        matched = [d for d in sent_docs if _doc_matches_ref(d, ref)]
-        doc = matched[0] if len(matched) == 1 else ""
-        ambiguous = len(matched) > 1 or (ambiguous_flag and not matched)
-        for field in fields:
-            units.append({
-                "unit_id": f"{ref['author']}{ref.get('year') or ''}:{field}",
-                "task_id": "", "field": field, "doc_id": doc,
-                "ref": ref,
-                "label": f"{ref.get('author_raw', ref['author'])}"
-                         f" {ref.get('year') or ''} 的"
-                         f"{_FIELD_ZH.get(field, field)}".strip(),
-                "ambiguous": ambiguous,
-                "comparison": bool(parsed["comparison"]["is_comparison"]),
-            })
+    root = parse_question(query or "")
+    units = []
+    for st in subtasks or [{}]:
+        task = st.get("task_id") or ""
+        text = st.get("query") or query or ""
+        parsed = parse_question(text)
+        refs = parsed["paper_refs"]
+        if not refs and len(root["paper_refs"]) == 1:
+            refs = root["paper_refs"]
+        for ref, (fields, qualifiers) in _question_scopes(text, refs):
+            matched = [d for d in docs if ref and _unit_doc_matches(d, ref)]
+            doc = matched[0] if len(matched) == 1 else ""
+            name = ref["author"] + ref["year"] if ref else "field"
+            prefix = f"{ref['author_raw']} {ref['year']} 的" if ref else ""
+            for field in fields or [""]:
+                uid = f"{name}:{field}"
+                label = prefix + _FIELD_ZH.get(field, field)
+                unit = {
+                    "unit_id": f"{task}:{uid}" if task else uid,
+                    "task_id": task, "field": field, "doc_id": doc,
+                    "label": f"{text}（{label}）" if task else label,
+                    "ambiguous": len(matched) > 1 or
+                                 bool(ref and ambiguous_flag and not matched),
+                    "comparison": bool(ref and parsed["comparison"]["is_comparison"]),
+                    "qualifiers": qualifiers,
+                }
+                if ref:
+                    unit["ref"] = ref
+                if field == "figure":
+                    figures = {m.group(1) for m in _FIGURE_LABEL.finditer(text)}
+                    if len(figures) == 1:
+                        unit["figure_no"] = next(iter(figures))
+                if task and not ref:
+                    unit["task_sources"] = list(dict.fromkeys(
+                        str(eid) for eid in st.get("evidence_ids") or []))
+                units.append(unit)
+    if subtasks and root["paper_refs"]:
+        # 规划器漏掉明确点名的论文或字段时，原问题的要求仍须检查。
+        for requested in expected_units(query, [], sent, degradations):
+            if not any(u.get("ref") and all(
+                       u["ref"][k] == requested["ref"][k] for k in ("author", "year"))
+                       and (not requested["field"]
+                            or u["field"] == requested["field"])
+                       for u in units):
+                units.append(requested)
     return units
 
 
 def structured_instruction(units, sent, feedback=None, preserved=None):
-    """回答员结构化输出指令（追加在原 prompt 后，不改证据与问题）。"""
-    unit_lines = "\n".join(
-        f"- task_id={u['task_id'] or '-'} field={u['field'] or '-'} "
-        f"doc_id={u['doc_id'] or '（按证据归属填写）'}：{u['label']}"
-        for u in units) or "- 回答问题的每个部分"
-    ev_lines = "\n".join(
-        f"- {e['evidence_id']}：{e['doc_id']}"
-        + (f" p.{e['page']}" if e.get("page") is not None else
-           f" PMID:{e.get('pmid', '')}")
-        for e in sent)
-    text = (
-        "\n\n【结构化回答要求】不要直接写自由文本答案，只输出一个 JSON 对象"
-        "（不要代码块标记）。文献片段已按证据编号 E1、E2… 标注。\n"
-        "所问字段（每个都必须给出结果或缺失原因，不得漏项、不得删必要结论）：\n"
-        + unit_lines + "\n可用证据编号（只能选这些实际提供的编号）：\n"
-        + ev_lines + "\n"
-        "JSON 结构：{\"fields\":[{\"task_id\":\"\",\"field\":\"字段名\","
-        "\"doc_id\":\"论文文件名.pdf\",\"status\":\"answered 或 missing\","
-        "\"missing_reason\":\"缺失时写原因，如 no_evidence/ambiguous_document\","
-        "\"claims\":[{\"text\":\"完整中文结论句（含数值与单位，不写引用标记）\","
-        "\"object\":\"对象/群体\",\"metric\":\"指标\",\"value\":数值或 null,"
-        "\"unit\":\"单位\",\"time\":\"时间点或空\",\"qualifiers\":\"限定条件或空\","
-        "\"relation\":\"定性关系或空\",\"evidence_ids\":[\"E1\"],"
-        "\"quote\":\"支持结论的最短原文句\",\"figure_no\":\"图号或空\","
-        "\"panel\":\"面板或空\"}]}],\"background\":[同 claims 结构，仅直接相关"
-        "且有据的背景],\"refusal\":false}\n"
-        "规则：1) 每条结论的数值、单位、对象、时间、限定必须能在所选证据原文"
-        "中找到直接支持；引用错页会被核查删除，宁可选对证据。2) 跨篇比较结论"
-        "用 sides 分别给出两侧：\"sides\":[{\"doc_id\":…,\"value\":…,\"unit\":…,"
-        "\"evidence_ids\":[…]}]，两侧缺一不可。3) 某字段证据不足就标 missing 并"
-        "写原因，不要猜、不要用其他论文/群体的数字替代、不要降低拒答标准。"
-        "4) 只有全部核心字段都无据时 refusal 才为 true。5) 问题若有字段清单"
-        "之外的部分，另加 field 条目回答，不得遗漏。")
+    """证据块已有编号。补答只列仍需处理的单元，文献和页码在核查后回填。"""
+    pending = units
     if preserved:
-        text += ("\n上一轮已核查通过的结论会由系统保留，你只需补答下面"
-                 "缺失字段，不要改动已通过结论的数值与引用。")
+        previous = [{**c, "preserved": True} for c in preserved]
+        _, pending = coverage(units, previous, [], [], sent)
+    lines = []
+    for u in pending:
+        task = f"task_id={u['task_id']} " if u.get("task_id") else ""
+        lines.append(f"- {task}field={u.get('field') or 'other'} {u['label']}")
+    text = (
+        "\n\n只输出一个紧凑 JSON 对象。每个所问事实一条简体中文短句，"
+        "不得漏答。只选本轮直接支持该句的证据编号，不写引用标记、文件名或空字段。\n"
+        '{"claims":[{"field":"字段名","text":"结论句","object":"对象",'
+        '"metric":"指标","evidence_ids":["E1"]}]}\n'
+        "数值结论须含 value 和 unit，保留原数值、单位、分母和正负号。"
+        "适用时填 time、qualifiers、relation、figure_no、panel 和清单中的 task_id。"
+        "定性结论附 quote（原文最短支持短语）。跨篇按文献分条，分别注明归属，不混用证据。"
+        "无依据的项写入顶层 missing 数组，每项含 field、适用的 task_id 和 reason。"
+        "全部无据时只输出 " '{"refusal":true}。'
+    )
+    if preserved:
+        text += "\n已通过的结论由系统保留，只补缺项，不重复已答内容。"
+    if lines:
+        title = "待答清单" if preserved else "待答清单（原问题的其他要求也须覆盖）"
+        text += "\n" + title + "：\n" + "\n".join(lines)
     if feedback:
-        text += "\n【补答反馈】" + feedback
+        text += "\n补答反馈：" + feedback
     return text
 
 
 # ---- 结构化解析 / 自由文本抽取 ----------------------------------------------
 
+
+def _evidence_ids(raw):
+    ids = raw.get("evidence_ids", raw.get("evidence_id", []))
+    if isinstance(ids, (str, int)):
+        ids = [ids]
+    if not isinstance(ids, list):
+        raise ValueError("invalid evidence_ids")
+    return list(dict.fromkeys(str(e).strip().upper() for e in ids
+                              if str(e).strip()))
+
+
 def _norm_claim(raw, idx, background=False, field="", doc_id="",
                 task_id=""):
     if not isinstance(raw, dict):
         return None
-    eids = raw.get("evidence_ids") or raw.get("evidence_id") or []
-    if isinstance(eids, (str, int)):
-        eids = [eids]
-    eids = [str(e).strip().upper() if re.fullmatch(r"[Ee]\d+", str(e).strip())
-            else str(e).strip() for e in eids if str(e).strip()]
+    eids = _evidence_ids(raw)
     sides = []
-    for s in raw.get("sides") or []:
-        if isinstance(s, dict):
-            se = s.get("evidence_ids") or []
-            if isinstance(se, (str, int)):
-                se = [se]
-            sides.append({
-                "doc_id": str(s.get("doc_id") or ""),
-                "value": s.get("value"), "unit": str(s.get("unit") or ""),
-                "object": str(s.get("object") or ""),
-                "evidence_ids": [str(e).strip().upper() for e in se],
-            })
+    for s in _records(raw, "sides"):
+        sides.append({
+            "doc_id": str(s.get("doc_id") or ""),
+            "value": s.get("value"), "unit": str(s.get("unit") or ""),
+            "object": str(s.get("object") or ""),
+            "evidence_ids": _evidence_ids(s),
+        })
     return {
         "claim_id": str(raw.get("claim_id") or f"c{idx}"),
         "task_id": str(raw.get("task_id") or task_id or ""),
@@ -266,54 +311,97 @@ def _norm_claim(raw, idx, background=False, field="", doc_id="",
     }
 
 
+def _records(data, key):
+    rows = data.get(key, [])
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise ValueError(f"invalid {key}")
+    return rows
+
+
 def parse_structured(draft):
-    """解析模型结构化输出。失败返回 ok=False，调用方走自由文本抽取。"""
-    text = (draft or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
+    """兼容旧 fields 和扁平 claims。区分普通文本与损坏的结构化响应。"""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (draft or "").strip(),
+                  flags=re.I).strip()
+    if not (text.startswith(("{", "[{")) or re.search(
+            r'\{\s*"(?:claims|fields|background|refusal|missing)"\s*:', text)):
         return {"ok": False, "error": "no_json"}
     try:
-        data = json.loads(text[start:end + 1])
-    except Exception as e:
-        return {"ok": False, "error": f"json_parse:{type(e).__name__}"}
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return {"ok": False, "error": "invalid_json"}
     if not isinstance(data, dict):
         return {"ok": False, "error": "not_object"}
-    claims, declared_missing, idx = [], [], 0
-    for f in data.get("fields") or []:
-        if not isinstance(f, dict):
-            continue
-        fclaims = []
-        for raw in f.get("claims") or []:
-            idx += 1
-            c = _norm_claim(raw, idx, field=f.get("field") or "",
-                            doc_id=f.get("doc_id") or "",
-                            task_id=f.get("task_id") or "")
-            if c and c["text"]:
-                claims.append(c)
-                fclaims.append(c)
-        if f.get("status") == "missing" or not fclaims:
-            declared_missing.append({
-                "task_id": str(f.get("task_id") or ""),
-                "field": str(f.get("field") or ""),
-                "doc_id": str(f.get("doc_id") or ""),
-                "reason": str(f.get("missing_reason") or "no_evidence"),
-            })
-    for raw in data.get("claims") or []:
-        idx += 1
-        c = _norm_claim(raw, idx)
-        if c and c["text"]:
-            claims.append(c)
-    background = []
-    for raw in data.get("background") or []:
-        idx += 1
-        c = _norm_claim(raw, idx, background=True,
-                        field=(raw or {}).get("field") or "background")
-        if c and c["text"]:
-            background.append(c)
+    claims, background, declared_missing = [], [], []
+    schema_error = False
+
+    def rows(data, key):
+        # 整个 JSON 必须完整；单个条目格式错误不应连带抹掉其他有效条目。
+        nonlocal schema_error
+        values = data.get(key, [])
+        if not isinstance(values, list):
+            schema_error = True
+            return
+        for row in values:
+            if isinstance(row, dict):
+                yield row
+            else:
+                schema_error = True
+
+    def add_claim(raw, parent=None, is_background=False):
+        nonlocal schema_error
+        parent = parent or {}
+        if not isinstance(raw.get("text", raw.get("conclusion")), str):
+            schema_error = True
+            return
+        try:
+            c = _norm_claim(raw, len(claims) + len(background) + 1,
+                            background=is_background,
+                            field=parent.get("field") or ("background" if is_background else ""),
+                            doc_id=parent.get("doc_id"), task_id=parent.get("task_id"))
+        except ValueError:
+            schema_error = True
+            return
+        if not c["text"]:
+            schema_error = True
+            return
+        # 标点和引用由系统生成，不能让结构化响应在句子外附带未核查文字。
+        c.update(prefix="", terminal="。", structured=True)
+        (background if c["background"] else claims).append(c)
+
+    def add_missing(f):
+        field = str(f.get("field") or "").strip()
+        declared_missing.append({
+            "task_id": str(f.get("task_id") or ""),
+            "field": _FIELD_SYNONYMS.get(field, field) if field != "other" else "",
+            "doc_id": str(f.get("doc_id") or ""),
+            "reason": str(f.get("reason") or f.get("missing_reason") or "no_evidence"),
+        })
+
+    for f in rows(data, "fields"):
+        if f.get("status") == "missing" or (not f.get("claims") and f.get("missing_reason")):
+            add_missing(f)
+        elif f.get("claims"):
+            for raw in rows(f, "claims"):
+                add_claim(raw, f)
+        else:
+            schema_error = True
+    for raw in rows(data, "claims"):
+        add_claim(raw)
+    for raw in rows(data, "background"):
+        add_claim(raw, is_background=True)
+    for f in rows(data, "missing"):
+        if "field" in f:
+            add_missing(f)
+        else:
+            schema_error = True
+    refusal = data.get("refusal", False)
+    if not isinstance(refusal, bool):
+        schema_error, refusal = True, False
+    if not claims and (schema_error or not (declared_missing or background or refusal)):
+        return {"ok": False, "error": "invalid_schema"}
     return {"ok": True, "claims": claims, "background": background,
-            "declared_missing": declared_missing,
-            "refusal": bool(data.get("refusal"))}
+            "error": "invalid_schema" if schema_error else "",
+            "declared_missing": declared_missing, "refusal": refusal}
 
 
 _CITE_RE = re.compile(r"(?:\[?来源：)?([^\s\[\]；,：]+\.pdf)\s+p\.(\d+)")
@@ -417,7 +505,7 @@ def extract_free_text_claims(draft, sent):
 
 # ---- 核查 -------------------------------------------------------------------
 
-_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_NUMBER_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 _UNIT_CATEGORIES = [
     ("participants", ("人", "名", "位", "受试者", "参与者", "志愿者",
                       "患者", "participants", "subjects", "volunteers",
@@ -428,7 +516,8 @@ _UNIT_CATEGORIES = [
 ]
 _CATEGORY_KEYWORDS = {
     "participants": ("participant", "subject", "volunteer", "individual",
-                     "patient", "受试者", "参与者", "志愿者", "患者", "纳入"),
+                     "patient", "control", "people", "adult", "children",
+                     "受试者", "参与者", "志愿者", "患者", "纳入"),
     "scans": ("scan", "扫描"),
     "visits": ("visit", "访视"),
     "images": ("image", "影像"),
@@ -440,7 +529,7 @@ _MARKER_PAIRS = [
      ("质控后", "after quality control", "post-qc", "after qc")),
     (("基线", "baseline"), ("随访", "follow-up", "follow up")),
     (("男性", "male", "men"), ("女性", "female", "women")),
-    (("健康", "healthy"), ("患者", "patient")),
+    (("健康", "healthy", "对照", "controls"), ("患者", "patient", "patients")),
 ]
 _DIRECTION_PAIRS = [
     (("增加", "上升", "升高", "扩大", "increase", "increased", "rise",
@@ -466,7 +555,12 @@ def _norm_text(text):
 
 def _numbers_with_spans(text):
     out = []
-    for m in _NUMBER_RE.finditer((text or "").replace("−", "-")):
+    text = _norm_text(str(text or ""))
+    # 数字之间的短横线表示范围，保留负号以及源串偏移量。
+    text = re.sub(r"(?<=\d)-(?=\d)", " ", text)
+    for m in _NUMBER_RE.finditer(text):
+        if re.search(r"(?:cm|mm|m)\^?$", text[:m.start()]) and m.group() in ("2", "3"):
+            continue
         try:
             out.append((float(m.group(0).replace(",", "")), m.start(),
                         m.end(), m.group(0)))
@@ -481,21 +575,18 @@ def _rounding_tol(value):
     return 0.5 * (10 ** -decimals) + 1e-9
 
 
-def _value_matches(value, ev_number, claim_text=""):
-    tol = _rounding_tol(value)
+def _value_matches(value, ev_number, claim_text="", context=""):
+    # 计数和精确值不接受任意百倍缩放。带方向的幅度可用负号表示下降。
+    tol = _rounding_tol(value) if re.search(r"约|大致|approx|about|~", claim_text) else 1e-9
+    up, down = _DIRECTION_PAIRS[0]
+    if _marker_present(up, claim_text) and (ev_number < 0 or value < 0):
+        return False
     if abs(ev_number - value) <= tol:
         return True
-    # 百分数与小数等价：41% <-> 0.41
-    if abs(ev_number - value / 100.0) <= tol / 100.0 + 1e-9:
-        return True
-    if abs(ev_number * 100.0 - value) <= tol:
-        return True
-    # 方向词 + 正值 <-> 负值
-    if abs(ev_number + value) <= tol and re.search(
-            r"下降|减少|降低|declin|decreas|reduc|lower|增加|上升|升高|"
-            r"increas|rise|higher", claim_text or "", re.I):
-        return True
-    return False
+    if abs(ev_number + value) > tol:
+        return False
+    return ((ev_number < 0 and _marker_present(down, claim_text)) or
+            (value < 0 and _marker_present(down, context)))
 
 
 def _unit_category(unit, text=""):
@@ -505,22 +596,39 @@ def _unit_category(unit, text=""):
             return cat
     if u in ("人", "名", "位", "例"):
         return "participants"
-    if "扫描" in u:
+    if "扫描" in u or (u == "次" and "扫描" in text):
         return "scans"
-    if "访视" in u:
+    if "访视" in u or (u == "次" and "访视" in text):
         return "visits"
-    if "影像" in u:
+    if "影像" in u or u in ("张", "幅", "张图像"):
         return "images"
     return ""
 
 
+_CONCEPTS = {
+    "hippocampus": r"海马|hippocamp",
+    "amygdala": r"杏仁核|amygdal",
+    "white_matter": r"白质|white matter",
+    "gray_matter": r"灰质|gr[ae]y matter",
+    "thickness": r"厚度|thickness",
+    "volume": r"体积|容积|volume",
+    "blue": r"蓝[色线]|blue",
+    "red": r"红[色线]|red",
+    "age": r"年龄|\bages?\b|\baged\b|\b(?:years?|months?) old\b",
+    "accuracy": r"准确率|准确度|accuracy",
+    "peak": r"峰值|达峰|peak",
+}
+
+
+def _concepts(text):
+    return {k for k, pattern in _CONCEPTS.items() if re.search(pattern, text)}
+
+
 def _tokens(text):
-    return {t for t in re.findall(r"[a-z][a-z-]{2,}", _norm_text(text))
-            if t not in _STOP_TOKENS}
-
-
-def _window(text, start, end, radius=180):
-    return text[max(0, start - radius):end + radius]
+    text = _norm_text(text)
+    words = set(re.findall(r"[a-z][a-z-]{2,}", text))
+    return ((words | {w[:-1] for w in words if w.endswith("s")}) -
+            _STOP_TOKENS) | _concepts(text)
 
 
 def _marker_present(markers, text_low):
@@ -532,6 +640,111 @@ def _marker_present(markers, text_low):
         elif m in text_low:
             return True
     return False
+
+
+_FIGURE_LABEL = re.compile(r"(?:figure|fig\.?|图)\s*(\d+)([a-z])?(?![a-z0-9])", re.I)
+_PANEL_LABEL = re.compile(
+    r"(?:panel|面板)\s*([a-z])(?![a-z])|\(([a-z])\)|"
+    r"(?:figure|fig\.?|图)\s*\d+([a-z])(?![a-z])", re.I)
+
+
+def _chart_scope(claim, ev_list):
+    """先约束图号和面板，再找指标和值，避免借用其他面板的数字。"""
+    body = _norm_text(claim.get("text"))
+    label = _FIGURE_LABEL.search(body)
+    panel_label = _PANEL_LABEL.search(body)
+    if not (claim.get("field") == "figure" or label or panel_label or
+            any(e.get("source_type") == "chart" for e in ev_list)):
+        return ev_list, None
+    fig = str(claim.get("figure_no") or (label.group(1) if label else ""))
+    named = next((v for v in panel_label.groups() if v), "") if panel_label else ""
+    panel = _norm_text(str(claim.get("panel") or named))
+    if label and label.group(1) != fig:
+        return [], "figure_mismatch"
+    if named and named != panel:
+        return [], "panel_mismatch"
+    selected = []
+    for ev in ev_list:
+        text = _norm_text(ev["text"])
+        number = str(ev.get("figure_no") or "")
+        if fig and number and fig != number:
+            continue
+        labels = list(_FIGURE_LABEL.finditer(text))
+        if fig and labels:
+            text = " ".join(text[m.start():n.start() if n else None]
+                            for m, n in zip(labels, labels[1:] + [None])
+                            if m.group(1) == fig)
+        elif fig and not number:
+            continue
+        if panel:
+            metadata = _norm_text(str(ev.get("panel") or ""))
+            if metadata and panel != metadata:
+                continue
+            sections = list(_PANEL_LABEL.finditer(text))
+            if sections:
+                text = " ".join(text[m.start():n.start() if n else None]
+                                for m, n in zip(sections, sections[1:] + [None])
+                                if panel in m.groups())
+            elif not metadata:
+                continue
+        if text:
+            selected.append(dict(ev, text=text))
+    return selected, None if selected else ("panel_mismatch" if panel else "figure_mismatch")
+
+
+def _numeric_context(text, start, end):
+    # 保持与数值索引同一坐标系。数字之间的逗号、小数点不是句界。
+    left = re.split(r"[。;!?！？]|(?<!\d)\.|\.(?!\d)", text[:start])[-1]
+    right = re.split(r"[。;!?！？]|(?<!\d)\.|\.(?!\d)", text[end:])[0]
+    # 并列的两组计数也要单独检查人群归属。
+    # between X and Y 是共用指标、单位的区间，不是两组独立观察。
+    between = re.search(r"\bbetween\s+[+-]?[\d,.]+\s+and\s*$", left)
+    if re.search(r"\d", left) and not between:
+        left = re.split(r"\band\b|,\s+|，", left)[-1]
+    if re.search(r"\d", right) and not re.search(r"\bbetween\s*$", left):
+        right = re.split(r"\band\b|,\s+|，", right)[0]
+    return left[-180:], right[:180]
+
+
+def _unit_matches(unit, category, left, right, context, fraction=False):
+    if category:
+        if re.match(r"\s*(?:%|岁|年|个?月|years?\b|months?\b|weeks?\b|days?\b)", right):
+            return False
+        distances = []
+        for cat, keywords in _CATEGORY_KEYWORDS.items():
+            for kw in keywords:
+                for m in re.finditer(re.escape(kw), left):
+                    distances.append((len(left) - m.end(), cat))
+                if kw in right:
+                    distances.append((right.index(kw), cat))
+        if distances and min(distances)[0] <= 60 and min(distances)[1] != category:
+            return False
+    if "%" in unit and not fraction and not re.match(r"\s*(?:%|percent)", right):
+        return False
+    if re.search(r"/(?:年|yr|year)|per year", unit) and not re.search(
+            r"每年|/年|annual|yearly|(?:per|/)\s*(?:year|yr)|y(?:ear)?-1", context):
+        return False
+    if unit in ("年", "岁", "years", "year") and re.search(
+            r"^\s*(?:months?|weeks?|days?|个月|月|天|周)", right):
+        return False
+    if unit in ("月", "个月", "months") and re.match(r"\s*(?:years?|年|岁)", right):
+        return False
+    metric_unit = re.match(r"(?:cm|mm|m)[23]?(?=$|/|\s)", unit)
+    if metric_unit and not re.match(r"\s*" + metric_unit.group() + r"(?![a-z0-9])", right):
+        return False
+    return True
+
+
+def _time_matches(time, context):
+    """结构化时间点与断言值须在相同局部上下文内，量纲也要一致。"""
+    for n, _, end, _ in _numbers_with_spans(time):
+        unit = re.match(r"\s*(年|岁|个?月|years?|months?)", time[end:])
+        suffix = unit.group(1).rstrip("s") if unit else ""
+        suffix = {"year": "年", "month": "月"}.get(suffix, suffix)
+        if not any(v == n and _unit_matches(suffix, "", "", context[e:], context)
+                   for v, _, e, _ in _numbers_with_spans(context)):
+            return False
+    return True
 
 
 def _supports(claim, ev_list):
@@ -549,8 +762,11 @@ def _supports(claim, ev_list):
             reasons.append("non_direct_section")
     if reasons:
         return False, sorted(set(reasons)), []
-    ev_text = "\n".join(e["text"] for e in ev_list)
-    ev_low = _norm_text(ev_text)
+    ev_list, error = _chart_scope(claim, ev_list)
+    if error:
+        return False, [error], []
+    evidence = [(ev["evidence_id"], _norm_text(ev["text"])) for ev in ev_list]
+    ev_low = " ".join(text for _, text in evidence)
     claim_scope = " ".join(str(claim.get(k) or "") for k in
                            ("object", "metric", "time", "qualifiers",
                             "relation", "text"))
@@ -572,7 +788,7 @@ def _supports(claim, ev_list):
     elif isinstance(raw_value, str) and re.search(r"\d", raw_value):
         values.extend(v for v, _s, _e, _r in _numbers_with_spans(raw_value))
     text_numbers = []
-    body = _CITE_RE.sub("", claim.get("text") or "")
+    body = _norm_text(_CITE_RE.sub("", claim.get("text") or ""))
     for v, s, e_, raw in _numbers_with_spans(body):
         before = body[max(0, s - 8):s]
         if re.search(r"(图|表|figure|fig\.|table|panel|面板)\s*$",
@@ -584,61 +800,68 @@ def _supports(claim, ev_list):
             continue
         text_numbers.append(v)
     check_values = list(dict.fromkeys(values + text_numbers))
-    ev_numbers = _numbers_with_spans(ev_text.replace(",", ""))
-    # 原文逗号数字：归一后位置近似即可，窗口取归一文本
-    ev_norm_numbers = _numbers_with_spans(ev_low.replace(",", ""))
+    unit = _norm_text(claim.get("unit") or "")
+    category = _unit_category(unit, claim_scope)
+    metric = _norm_text((claim.get("metric") or "") + " " + (claim.get("object") or ""))
+    required = _concepts(metric)
+    # 正文给出的具体对象优先于笼统的指标名。背景词和时间不作为数值目标。
+    if claim.get("structured"):
+        required |= _concepts(body) & {"hippocampus", "amygdala", "white_matter",
+                                        "gray_matter", "blue", "red"}
     matched_windows = []
-    matched_hits = []
-    for v in check_values:
-        hits = [(s, e_) for n, s, e_, _r in ev_norm_numbers
-                if _value_matches(v, n, claim_scope)]
+    supporting_ids = set()
+    time = _norm_text(claim.get("time"))
+    time_numbers = {n for n, *_ in _numbers_with_spans(time)}
+    named = re.search(r"([A-Z][a-zA-Z]{2,})\s*(?:cohort\b|队列)", claim.get("object") or "")
+    samples = [(eid, text, _numbers_with_spans(text)) for eid, text in evidence]
+    for value in dict.fromkeys(check_values + sorted(time_numbers)):
+        errors = []
+        hits = []
+        is_time = value in time_numbers and value not in values
+        for eid, text, numbers in samples:
+            for n, start, end, raw in numbers:
+                left, right = _numeric_context(text, start, end)
+                window = left + raw + right
+                fraction = (not is_time and "%" in unit and abs(n) <= 1 and
+                            not re.match(r"\s*(?:%|percent)", right) and
+                            bool(re.search(r"\b(?:proportion|fraction)\b|比例|占比", window)))
+                if not _value_matches(value, n * 100 if fraction else n, scope_low, window):
+                    continue
+                if not is_time and time_numbers and not _time_matches(time, window):
+                    errors.append("qualifier_mismatch")
+                    continue
+                if (not is_time and named and body
+                        and named.group(1).lower() not in window
+                        and (named.group(1).lower() not in doc.lower()
+                             or re.search(r"\b[a-z]+\s+cohort\b", window))):
+                    errors.append("wrong_attribution")
+                    continue
+                if not is_time and not _unit_matches(unit, category, left, right, window, fraction):
+                    errors.append("unit_mismatch")
+                    continue
+                if not is_time and required and not required <= _concepts(window):
+                    # 图注经常用分号分隔指标和峰值，限已选定的同一面板。
+                    if not (claim.get("field") == "figure" and claim.get("panel")
+                            and "peak" in _concepts(window) and required <= _concepts(text)):
+                        errors.append("unrelated_number")
+                        continue
+                hits.append((window, eid))
         if not hits:
-            reasons.append("number_not_in_evidence")
-        else:
-            matched_hits.extend(hits)
-            matched_windows.extend(
-                _window(ev_low, s, e_) for s, e_ in hits)
-    # 句级语境：标记/单位/关系只看数值所在句，拒同段其他句子的词替代
-    sentence_context = ""
-    if matched_hits:
-        # 小数点不是句界：先占位再切句，位置与原文一一对应
-        protected = re.sub(r"(?<=\d)\.(?=\d)", "\x00", ev_low)
-        spans = [(m.start(), m.end()) for m in re.finditer(
-            r"[^.!?。！？]+[.!?。！？]?", protected)]
-        picked = []
-        for hs, he in matched_hits:
-            for ss, se in spans:
-                if ss <= hs < se and ev_low[ss:se] not in picked:
-                    picked.append(ev_low[ss:se])
-        sentence_context = " ".join(picked)
-    # 单位类别（受试者 vs 扫描/访视/影像）与分母限定
-    category = _unit_category(claim.get("unit") or "")
-    if category and check_values and matched_windows:
-        own = _CATEGORY_KEYWORDS[category]
-        others = {c: kw for c, kw in _CATEGORY_KEYWORDS.items()
-                  if c != category}
-        # 数值最近的类别词决定其单位归属（如 1,240 scans 不能说成人）
-        nearest = []
-        for hs, he in matched_hits:
-            best = None
-            for cat, keywords in _CATEGORY_KEYWORDS.items():
-                for kw in keywords:
-                    for m in re.finditer(re.escape(kw), ev_low):
-                        dist = min(abs(m.start() - he), abs(hs - m.end()))
-                        if dist <= 60 and (best is None or dist < best[0]):
-                            best = (dist, cat)
-            if best:
-                nearest.append(best[1])
-        if nearest and category not in nearest:
-            reasons.append("unit_mismatch")
-    if (claim.get("unit") or "").strip() in ("%", "％") and check_values \
-            and matched_windows:
-        if not any("%" in w or "percent" in w for w in matched_windows):
-            reasons.append("unit_mismatch")
+            reasons.append(errors[0] if errors else "number_not_in_evidence")
+        for window, eid in hits:
+            matched_windows.append(window)
+            supporting_ids.add(eid)
+    sentence_context = " ".join(matched_windows)
+    if not check_values and not required <= _concepts(ev_low):
+        reasons.append("unsupported_qualitative")
     # 对象/限定/时间标记：结论声明的标记在数值语境中缺失且对立标记在场
     context = sentence_context or ev_low
     marker_scope = _norm_text(" ".join(
         str(claim.get(k) or "") for k in ("object", "time", "qualifiers")))
+    if claim.get("structured"):
+        marker_scope += " " + " ".join(re.findall(
+            r"男性|女性|\b(?:male|female|men|women)\b|基线|随访|质控前|质控后",
+            body))
     for side_a, side_b in _MARKER_PAIRS:
         for mine, opposite in ((side_a, side_b), (side_b, side_a)):
             if _marker_present(mine, marker_scope) and \
@@ -669,35 +892,13 @@ def _supports(claim, ev_list):
                 _marker_present(pos, context) and \
                 not _marker_present(neg, context):
             reasons.append("direction_mismatch")
-    # 图表：图号/面板/指标所在面板段
-    fig_no = str(claim.get("figure_no") or "")
-    panel = str(claim.get("panel") or "").strip().upper()
-    is_chart_claim = (claim.get("field") == "figure"
-                      or any(e.get("source_type") == "chart"
-                             for e in ev_list)
-                      or bool(re.search(r"图\s*\d|figure\s*\d|面板|panel",
-                                        claim.get("text") or "", re.I)))
-    if not is_chart_claim:
-        fig_no, panel = "", ""
-    if fig_no:
-        if not re.search(rf"(?:figure|fig\.|图)\s*{re.escape(fig_no)}\b",
-                         ev_low) and not any(
-                e.get("figure_no") == fig_no for e in ev_list):
-            reasons.append("figure_mismatch")
-    if panel:
-        segments = re.split(r"panel\s*([a-z])\b", ev_low)
-        panel_text = ""
-        for i in range(1, len(segments) - 1, 2):
-            if segments[i].upper() == panel:
-                panel_text = segments[i + 1]
-        if not panel_text:
+    if assoc_claim and not any(k in context for k in _POS_ASSOC + _NEG_ASSOC):
+        reasons.append("relation_mismatch")
+    if claim.get("field") == "figure" and claim.get("panel"):
+        # 仅单位相同不能证明两个指标相同。
+        terms = _tokens(claim.get("metric")) - {"figure", "panel"}
+        if terms and not terms & _tokens(ev_low):
             reasons.append("panel_mismatch")
-        else:
-            metric_tokens = _tokens(claim.get("metric") or "")
-            unit = (claim.get("unit") or "").lower()
-            if metric_tokens and not (metric_tokens & _tokens(panel_text)) \
-                    and (not unit or unit not in panel_text):
-                reasons.append("panel_mismatch")
     # 相关性：数值命中须与对象/指标/字段词同语境，拒同页无关数字
     if check_values and matched_windows and not reasons:
         from .p1_retrieval import field_terms
@@ -705,19 +906,23 @@ def _supports(claim, ev_list):
                      | _tokens(claim.get("metric") or "")
                      | {t.lower() for t in field_terms(
                          claim.get("field") or "")})
-        quote_tokens = _tokens(claim.get("quote") or "")
-        if relevance and not any(
-                (relevance | quote_tokens) & _tokens(w)
+        relevance.update(_CATEGORY_KEYWORDS.get(category, ()))
+        quote = _norm_text(claim.get("quote") or "")
+        if relevance and not required and not any(
+                (quote and quote in w) or relevance & _tokens(w)
                 or any(t in w for t in relevance if not t.isascii())
                 for w in matched_windows):
             reasons.append("unrelated_number")
     # 原句：定性结论（无数值）须有原句或关系标记在证据中
-    quote = _norm_text(claim.get("quote") or "")
+    quote = _norm_text(claim.get("quote") or "").strip('“”"‘’')
     quote_ok = bool(quote) and quote in ev_low
     if not check_values and not quote_ok:
         rel_tokens = _tokens(claim.get("metric") or "") | _tokens(
             claim.get("object") or "")
-        if rel_tokens and not (rel_tokens & _tokens(ev_low)):
+        if (claim.get("structured") and (quote or not rel_tokens)
+                and body.rstrip("。") not in ev_low):
+            reasons.append("unsupported_qualitative")
+        elif rel_tokens and not (rel_tokens & _tokens(ev_low)):
             reasons.append("unsupported_qualitative")
     if reasons:
         return False, sorted(set(reasons)), []
@@ -729,11 +934,7 @@ def _supports(claim, ev_list):
         contributes = False
         if quote_ok and quote in e_low:
             contributes = True
-        if check_values and any(
-                _value_matches(v, n, claim_scope)
-                for v in check_values
-                for n, _s, _e, _r in _numbers_with_spans(
-                    e_low.replace(",", ""))):
+        if check_values and e["evidence_id"] in supporting_ids:
             contributes = True
         if not check_values and (
                 _tokens(claim.get("object") or "") & _tokens(e_low)
@@ -764,6 +965,13 @@ def _verify_single(claim, sent, sent_by_id):
         return None, ["fabricated_citation"], None
     if not legal:
         return None, ["missing_citation"], None
+    # 文件名不必由模型复写。单条结论只能绑定一篇，同篇跨页仍可联合核查。
+    sources = {(e["doc_id"], e.get("pmid")) for e in legal}
+    if len(sources) != 1:
+        return None, ["wrong_attribution"], None
+    source, pmid = next(iter(sources))
+    if not claim.get("doc_id"):
+        claim = {**claim, "doc_id": source}
     ok, reasons, contributing = _supports(claim, legal)
     if ok:
         verified = dict(claim)
@@ -773,8 +981,8 @@ def _verify_single(claim, sent, sent_by_id):
         verified["support_quote"] = claim.get("quote") or ""
         return verified, [], None
     # 局部纠错：只在送模池内重选直接支持片段（同篇优先，归属不跨篇借数）
-    doc = claim.get("doc_id") or ""
-    candidates = [e for e in sent if not doc or e["doc_id"] == doc]
+    doc = claim["doc_id"]
+    candidates = [e for e in sent if e["doc_id"] == doc and e.get("pmid") == pmid]
     scored = []
     for e in candidates:
         if e["evidence_id"] in eids:
@@ -815,6 +1023,12 @@ def verify_claims(claims, sent, units):
     sent_by_id = {e["evidence_id"]: e for e in sent or []}
     verified, dropped, corrections, decisions = [], [], [], []
     for claim in claims or []:
+        if _CITE_RE.search(claim["text"]) or _PMID_RE.search(claim["text"]):
+            reasons = ["embedded_citation"]
+            dropped.append({**claim, "reasons": reasons})
+            decisions.append({"claim_id": claim.get("claim_id"),
+                              "decision": "dropped", "reasons": reasons})
+            continue
         sides = claim.get("sides") or []
         if sides:
             side_results, side_reasons, side_corrections = [], [], []
@@ -886,50 +1100,100 @@ def verify_claims(claims, sent, units):
 
 # ---- 覆盖与终态 --------------------------------------------------------------
 
-def _claim_covers_unit(claim, unit, sent_by_id):
-    if unit.get("task_id"):
-        if claim.get("task_id") == unit["task_id"]:
-            return True
-        for eid in claim.get("verified_evidence_ids") or []:
-            ev = sent_by_id.get(eid) or {}
-            if any(a.get("task_id") == unit["task_id"]
-                   for a in ev.get("attributions") or []):
-                return True
-        return bool(unit.get("doc_id")
-                    and claim.get("doc_id") == unit["doc_id"]
-                    and not claim.get("task_id"))
-    field_ok = (not unit.get("field") or not claim.get("field")
-                or claim.get("field") == unit["field"]
-                or claim.get("field") == "other")
-    if not field_ok:
-        unit_field_by_unit = {"岁": "age", "人": "sample_size",
-                              "名": "sample_size", "例": "sample_size"}
-        if unit_field_by_unit.get((claim.get("unit") or "").strip()) \
-                == unit.get("field"):
-            field_ok = True
-        # 带数值/关系的结论本身就是结果（如图表峰值结论覆盖 result）
-        if unit.get("field") == "result" and (
-                claim.get("value") is not None or claim.get("relation")):
-            field_ok = True
-    if not field_ok:
-        # 证据归属字段对上也算覆盖（模型 field 标签写错时不丢结论）
-        field_ok = any(
-            a.get("field") == unit.get("field")
-            for eid in claim.get("verified_evidence_ids") or []
-            for a in (sent_by_id.get(eid) or {}).get("attributions") or [])
-    if not field_ok:
+def _claim_field_matches(claim, field):
+    """字段别名和陈述本身可补足标签，检索时附加的字段不证明已经作答。"""
+    label = (claim.get("field") or "").strip()
+    label = _FIELD_SYNONYMS.get(label, label)
+    if not field or field == label:
+        return True
+    text = " ".join(str(claim.get(k) or "") for k in ("text", "metric"))
+    unit = (claim.get("unit") or "").strip()
+    if field == "sample_size":
+        return bool(_unit_category(unit) or re.search(
+            r"\d\s*(?:人|名|例|位|次扫描|张影像|participants?|subjects?|scans?)"
+            r"|(?:样本量|人数|sample size|N)\s*[为=:：]?\s*\d", text, re.I))
+    if field == "age":
+        return unit == "岁" or bool(re.search(
+            r"\d\s*岁|(?:年龄|aged?|years old).{0,10}\d|\d\s*years old", text, re.I))
+    if field == "figure":
+        return bool(_FIGURE_LABEL.search(text) or re.search(
+            r"(?:表|table)\s*\d", text, re.I))
+    from .p1_retrieval import FIELDS
+    if field not in FIELDS:
         return False
+    if label and label not in ("other", "figure") and label in FIELDS:
+        return False
+    return bool(re.search(FIELDS[field][0], text, re.I))
+
+
+def _row_matches_task(claim, unit, evidence):
+    """旧自由文本无 task_id 时，所答字段和核查后的来源必须同时对应。"""
+    if unit.get("ref") or not unit.get("task_sources"):
+        return False
+    header = re.match(r"^\s*([^:：\n]{1,24})[:：]\s*\S", claim.get("text") or "")
+    if header and _asked_fields(header[1])[0] != [unit.get("field")]:
+        return False
+    if not header and (not unit.get("field") or claim.get("structured")
+                       or not _claim_field_matches(claim, unit["field"])):
+        return False
+    sources = {f"{e['doc_id']} p.{e.get('page')}" for e in evidence}
+    if not sources:
+        sources = {f"{c.get('source')} p.{c.get('page')}"
+                   for c in claim.get("verified_citations") or []}
+    return bool(sources.intersection(unit["task_sources"]))
+
+
+def _claim_covers_unit(claim, unit, sent_by_id):
+    # 补答轮的 E 编号可能重用，保留的结论只认原轮核查后的来源。
+    evidence = [] if claim.get("preserved") else [
+        sent_by_id[eid] for eid in claim.get("verified_evidence_ids") or []
+        if eid in sent_by_id]
+    task = unit.get("task_id")
+    if task:
+        assigned = claim.get("task_id")
+        if assigned and assigned != task:
+            return False
+        if not assigned and not (unit.get("field") and unit.get("doc_id")):
+            task_ids = (set(claim.get("verified_task_ids") or [])
+                        if claim.get("preserved") else
+                        {a.get("task_id") for e in evidence
+                         for a in e.get("attributions") or [] if a.get("task_id")})
+            # 同页可有多条检索归属。旧表格仍须同时对上标题、核查页与任务。
+            if task not in task_ids and not _row_matches_task(claim, unit, evidence):
+                return False
+    if not _claim_field_matches(claim, unit.get("field")):
+        return False
+    if unit.get("figure_no"):
+        label = _FIGURE_LABEL.search(claim.get("text") or "")
+        number = claim.get("figure_no") or (label.group(1) if label else "")
+        if str(number) != unit["figure_no"]:
+            return False
+    if unit.get("qualifiers"):
+        scope = _norm_text(" ".join(str(claim.get(k) or "") for k in
+                                    ("text", "object", "time", "qualifiers")))
+        for qualifier in unit["qualifiers"]:
+            markers = next(group for pair in _MARKER_PAIRS
+                           for group in pair if qualifier in group)
+            if not _marker_present(markers, scope):
+                return False
+    sources = {e["doc_id"] for e in evidence}
+    if not sources:
+        sources = {c.get("source") for c in claim.get("verified_citations") or []}
     sides = claim.get("verified_sides") or []
-    if unit.get("comparison") and not unit.get("doc_id"):
-        docs = {s["doc_id"] for s in sides} or {claim.get("doc_id")}
-        return len([d for d in docs if d]) >= 2
+    if sides:
+        docs = {s["doc_id"] for s in sides if s.get("doc_id")}
+        if len(docs) < 2 or (sources and not docs <= sources):
+            return False
+    elif claim.get("doc_id"):
+        docs = {claim["doc_id"]}
+        if sources and not docs <= sources:
+            return False
+    else:
+        docs = sources if len(sources) == 1 else set()
     if unit.get("doc_id"):
-        if claim.get("doc_id") == unit["doc_id"]:
-            return True
-        return any(s["doc_id"] == unit["doc_id"] for s in sides)
+        return unit["doc_id"] in docs
     if unit.get("ref"):
-        return _doc_matches_ref(claim.get("doc_id") or "", unit["ref"]) \
-            or any(_doc_matches_ref(s["doc_id"], unit["ref"]) for s in sides)
+        return any(_unit_doc_matches(d, unit["ref"]) for d in docs if d)
     return True
 
 
@@ -1021,20 +1285,20 @@ def render_answer(verified, background, missing, status,
     lines, mapping, actual, seen = [], [], [], set()
 
     def render_claim(claim):
+        # E 编号只在生成该条结论的请求内有效。优先使用核查当轮的快照。
+        snapshot = claim.get("verified_citations") or []
+        if not snapshot and not claim.get("preserved"):
+            snapshot = [_citation_of(sent_by_id[eid])
+                        for eid in claim.get("verified_evidence_ids") or []
+                        if eid in sent_by_id]
         citations = []
-        for eid in claim.get("verified_evidence_ids") or []:
-            ev = sent_by_id.get(eid)
-            if ev is None:
-                continue
-            cit = _citation_of(ev)
-            if cit not in citations:
-                citations.append(cit)
-        for cit in claim.get("verified_citations") or []:
+        for cit in snapshot:
             if cit not in citations:
                 citations.append(cit)
         body = (claim.get("text") or "").lstrip().rstrip("。；;")
         markers = "".join(_citation_marker(c) for c in citations)
         mapping.append({"claim_id": claim.get("claim_id"),
+                        "evidence_round": claim.get("evidence_round", 1),
                         "evidence_ids": claim.get(
                             "verified_evidence_ids") or [],
                         "citations": citations})
@@ -1079,7 +1343,7 @@ def render_answer(verified, background, missing, status,
 
 def process_draft(draft, *, query, subtasks, sent, tool_status="",
                   dependency_error="", missing_user_input=False,
-                  degradations=None, preserved_claims=None):
+                  degradations=None, preserved_claims=None, evidence_round=None):
     """草稿 -> 核查 -> 覆盖 -> 终态 -> 渲染。agent verifier 与离线
     对照共用同一入口，保证提示词/核查/渲染/响应转换共用结构化结果。"""
     units = expected_units(query, subtasks, sent, degradations)
@@ -1107,8 +1371,8 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
         claims, background = parsed["claims"], parsed["background"]
         declared_missing = parsed["declared_missing"]
         refusal_flag = parsed["refusal"]
-        format_ok = True
-    else:
+        format_ok = not parsed.get("error")
+    elif parsed["error"] == "no_json":
         extracted = extract_free_text_claims(draft, sent)
         claims = extracted["claims"]
         background = []
@@ -1117,6 +1381,23 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
         additional = extracted["unverified_additional"]
         refusal_flag = bool(refusal_segments) and not claims
         format_ok = bool(claims)
+    else:
+        # 截断的 JSON 不能从残片中抽取自由文本引用。
+        claims, background, declared_missing = [], [], []
+        refusal_flag = format_ok = False
+    preserved = [{**c, "preserved": True} for c in preserved_claims or []]
+    if evidence_round is None:
+        evidence_round = 1 + max((c.get("evidence_round", 1) for c in preserved),
+                                 default=0)
+    ids = {c["claim_id"] for c in preserved}
+    for idx, c in enumerate(claims + background, start=1):
+        c["evidence_round"] = evidence_round
+        if c["claim_id"] in ids:
+            candidate = f"r{evidence_round}-c{idx}"
+            while candidate in ids:
+                candidate += "_"
+            c["claim_id"] = candidate
+        ids.add(c["claim_id"])
     if p2_enabled("verify"):
         core = verify_claims(claims, sent, units)
         bg = verify_claims(background, sent, units)
@@ -1125,12 +1406,14 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
                 "decisions": []}
         bg = {"verified": background, "dropped": [], "corrections": [],
               "decisions": []}
-    verified = list(core["verified"])
-    # 上一轮已支持结论沿用原证据 ID/引用合并（补检重答不丢已答部分）
-    seen_keys = {(c.get("field"), c.get("doc_id"), c.get("text"))
-                 for c in verified}
-    for pc in preserved_claims or []:
-        key = (pc.get("field"), pc.get("doc_id"), pc.get("text"))
+    sent_by_id = {e["evidence_id"]: e for e in sent}
+    for claim in core["verified"]:
+        claim["verified_task_ids"] = sorted({
+            a["task_id"] for eid in claim.get("verified_evidence_ids") or []
+            for a in sent_by_id[eid].get("attributions") or [] if a.get("task_id")})
+    verified, seen_keys = [], set()
+    for pc in preserved + core["verified"]:
+        key = (pc.get("task_id"), pc.get("field"), pc.get("doc_id"), pc.get("text"))
         if key not in seen_keys:
             verified.append(pc)
             seen_keys.add(key)
@@ -1139,11 +1422,13 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
     core_covered = len(units) - len(missing)
     status = decide_status(core_total=len(units), core_covered=core_covered,
                            missing_user_input=missing_user_input)
+    format_error = parsed.get("error", "") if parsed.get("error") != "no_json" else ""
+    if format_error and not verified and not missing_user_input:
+        status = "error"
     dropped_core = [d for d in core["dropped"]
-                    if (d.get("field"), d.get("doc_id"), d.get("text"))
-                    not in {(c.get("field"), c.get("doc_id"),
-                             c.get("text")) for c in verified}]
-    if status == "verified" and dropped_core:
+                    if (d.get("task_id"), d.get("field"), d.get("doc_id"),
+                        d.get("text")) not in seen_keys]
+    if status == "verified" and (dropped_core or format_error):
         # 有结论未通过核查被删：不得 verified，保留可核实部分标缺项
         status = "partial"
         missing = missing + [{"unit_id": "dropped", "task_id": "",
@@ -1177,6 +1462,8 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
     if subtasks:
         subtask_complete = core_covered == len(units)
     verify_failures = []
+    if format_error:
+        verify_failures.append({"subtask_id": "", "reason": format_error})
     for m in missing:
         if m.get("task_id"):
             verify_failures.append({"subtask_id": m["task_id"],
@@ -1197,12 +1484,14 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
         "corrections": core["corrections"] + bg["corrections"],
         "field_results": field_results, "missing_units": missing,
         "format_ok": format_ok, "refusal_flag": refusal_flag,
+        "format_error": format_error,
+        "draft_chars": len(draft or ""),
         "render_check": check, "citation_mapping": mapping,
         "status_detail": {**base_detail,
                           "evidence_status": evidence_status,
                           "subtask_complete": subtask_complete,
                           "final_status": status,
-                          "reason": refusal_reason},
+                          "reason": refusal_reason or format_error},
         "verify_failures": verify_failures,
         "unverified_additional": additional,
         "declared_missing": declared_missing,

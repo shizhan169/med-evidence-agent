@@ -833,16 +833,21 @@ def test_get_checkpointer_cm_conn_string_failure(monkeypatch, tmp_path):
     assert agent._get_checkpointer_cm() is None
 
 
-def test_run_figure_goes_through_chart_read(monkeypatch):
-    # 图表题走 chart_read 节点：VLM 不可用时退回 retriever，问答照常完成
-    chunks = [{"text": "总白质体积在 28.7 岁达到峰值。",
-               "source": "2022-bethlehem-brain-charts.pdf", "page": 3}]
-    answer = "总白质体积在 28.7 岁达到峰值 [来源：2022-bethlehem-brain-charts.pdf p.3]"
+def _mock_figure_text_fallback(monkeypatch):
+    # 工具不可用时，检索返回的图注须与问题中的图号和文献对应。
+    chunks = [{"text": "图 4 的曲线先上升后下降。",
+               "source": "2013-fujita-synthetic.pdf", "page": 3}]
+    answer = "图 4 的曲线先上升后下降 [来源：2013-fujita-synthetic.pdf p.3]"
     monkeypatch.setattr("app.rag.retrieve", lambda query, top_k=10, llm_call=None: chunks)
     monkeypatch.setattr("app.agent._call_llm", lambda prompt: answer)
     monkeypatch.setattr("app.agent.call_tool",
                         lambda name, **kw: {"success": False, "data": None,
                                             "error": "VLM 不可用"})
+
+
+def test_run_figure_goes_through_chart_read(monkeypatch):
+    # 图表题走 chart_read 节点：VLM 不可用时退回 retriever，问答照常完成
+    _mock_figure_text_fallback(monkeypatch)
     result = agent.run("Fujita 图 4 的曲线趋势如何？")
     assert result["answer_status"] == "verified"
     assert result["verified"] is True
@@ -895,16 +900,9 @@ def test_run_checkpointer_failure_falls_back(monkeypatch):
 
 def test_sequential_figure_goes_through_chart_read(monkeypatch):
     # 图不可用时退回顺序执行：图表题走 chart_read 节点
-    chunks = [{"text": "总白质体积在 28.7 岁达到峰值。",
-               "source": "2022-bethlehem-brain-charts.pdf", "page": 3}]
-    answer = "总白质体积在 28.7 岁达到峰值 [来源：2022-bethlehem-brain-charts.pdf p.3]"
+    _mock_figure_text_fallback(monkeypatch)
     monkeypatch.setattr("app.agent._build_graph",
                         lambda checkpointer=None: (_ for _ in ()).throw(RuntimeError("图挂了")))
-    monkeypatch.setattr("app.rag.retrieve", lambda query, top_k=10, llm_call=None: chunks)
-    monkeypatch.setattr("app.agent._call_llm", lambda prompt: answer)
-    monkeypatch.setattr("app.agent.call_tool",
-                        lambda name, **kw: {"success": False, "data": None,
-                                            "error": "VLM 不可用"})
     result = agent.run("Fujita 图 4 的曲线趋势如何？")
     assert result["answer_status"] == "verified"
     assert result["verified"] is True
