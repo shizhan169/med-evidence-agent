@@ -59,7 +59,7 @@ FIELDS = {
         ["sex", "male", "female", "gender"],
         ["male", "female", "sex", "gender", "男性", "女性"]),
     "cohort": (
-        r"队列|数据集|人群|研究对象|\bcohorts?\b|\bdatasets?\b|\bpopulation\b",
+        r"哪些队列|什么队列|队列是|数据集|人群特征|研究对象|\bcohorts?\b|\bdatasets?\b|\bpopulation\b",
         ["cohort", "datasets", "dataset", "population", "participants"],
         ["cohort", "dataset", "population", "队列", "数据集"]),
     "followup": (
@@ -178,7 +178,10 @@ def searchable_text(text):
 
 
 def _term_in(term, lowered_text):
-    return term.lower() in lowered_text
+    term = term.lower()
+    if re.fullmatch(r"[a-z][a-z-]*", term):
+        return bool(re.search(r"\b" + re.escape(term) + r"\b", lowered_text))
+    return term in lowered_text
 
 
 # ---- 句子组 ----------------------------------------------------------------
@@ -431,6 +434,16 @@ def _direct_status(chunk, attribution):
             return False, "object_mismatch"
     terms = field_terms(field)
     if terms and not any(_term_in(t, text_low) for t in terms):
+        return False, "field_mismatch"
+    compact = re.sub(r"\s+", "", text_low)
+    if field == "sample_size" and not re.search(
+            r"\d[\d,]*(?:participants?|subjects?|individuals?|scans?|"
+            r"人|名|例)|(?:participants?|subjects?|sample|受试者|样本)"
+            r"[^.。]{0,40}\d", compact):
+        return False, "field_mismatch"
+    if field == "age" and not re.search(
+            r"\d+(?:\.\d+)?(?:years?|岁)|(?:mean)?age(?:was|is|of|:|=)?\d|"
+            r"年龄(?:为|是|:|：)?\d", compact):
         return False, "field_mismatch"
     return True, ""
 
@@ -706,8 +719,12 @@ def parse_question(query):
             objects.append(m.group(1))
     for m in re.finditer(r"([\u4e00-\u9fffA-Za-z]{2,12})队列", q):
         objects.append(m.group(1))
+    cohort_objects = [m.group(1) for m in re.finditer(
+        r"([A-Za-z][A-Za-z0-9-]*)\s*(?:队列|cohort)", q, re.I)]
     objects = list(dict.fromkeys(
-        o for o in objects if _norm_key(o) not in {r["author"] for r in refs}))
+        [o for o in objects
+         if _norm_key(o) not in {r["author"] for r in refs}]
+        + cohort_objects))
     timepoints = [m.group(0) for m in re.finditer(
         r"基线|随访|baseline|follow-?up|第[一二三四五六七八九十\d]+年|"
         r"\d+\s*年(?:随访|时|后)?|at age \d+", q, re.I)]

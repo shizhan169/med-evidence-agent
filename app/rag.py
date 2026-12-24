@@ -1276,7 +1276,7 @@ def retrieve_in_document(source: str, field: str, query: str) -> list:
                        limit=RRF_POOL_PER_SIDE, where={"source": source})
     k = _keyword_chunks(collection, fq["tokens"] or _query_tokens(query),
                         limit=RRF_POOL_PER_SIDE, source=source)
-    fused = _rrf_fuse([v, k], top_k=5)
+    fused = _rrf_fuse([v, k], top_k=10)
     seen = {c.get("id") for c in fused}
     try:
         _, all_chunks = _get_bm25_index(collection)
@@ -1297,7 +1297,7 @@ def retrieve_in_document(source: str, field: str, query: str) -> list:
             "hit_type": "main", "route": "gap_refill",
             "objects": parsed.get("objects") or []}]
         out.append(item)
-    for j, c in enumerate(extra[:3]):
+    for j, c in enumerate(extra[:5]):
         out.append({
             "id": c.get("id"), "text": _strip_context(c.get("text") or ""),
             "source": source, "page": c.get("page"),
