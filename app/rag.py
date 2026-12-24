@@ -583,7 +583,7 @@ def context_budget_chars() -> int:
         return MAX_CONTEXT_CHARS
 
 
-def apply_context_budget(chunks: list, max_chars: int = None,
+def _apply_context_budget_legacy(chunks: list, max_chars: int = None,
                          query: str = "") -> list:
     """把合并后的证据片段压进总预算，保留引用锚点、按相关性降级。
 
@@ -685,6 +685,50 @@ def apply_context_budget(chunks: list, max_chars: int = None,
         kept_idx.add(i)
         used += n
     return [c for i, c in enumerate(chunks) if i in kept_idx]
+
+
+def apply_context_budget_with_report(chunks: list, max_chars: int = None,
+                                     query: str = ""):
+    """P1 组装入口：合并保留归属后轮流分配直接证据（预算含标签分隔符）。
+    返回 (selected, allocation|None)。开关 MEDEV_P1_ASSEMBLY=off 或
+    max_chars<=0 时走整改前逻辑，allocation=None（复现 A）。"""
+    if max_chars is None:
+        max_chars = context_budget_chars()
+    chunks = list(chunks or [])
+    from .p1_retrieval import (allocate_evidence, classify_section,
+                                evidence_block_cost, p1_enabled)
+    if max_chars <= 0 or not p1_enabled("assembly"):
+        return _apply_context_budget_legacy(chunks, max_chars=max_chars,
+                                            query=query), None
+    total_cost = sum(evidence_block_cost(c) for c in chunks)
+    keys = [(c.get("source"), c.get("page"), c.get("text")) for c in chunks]
+    needs_work = (total_cost > max_chars or len(set(keys)) != len(keys)
+                  or any(c.get("adjacent") or c.get("hit_type") == "adjacent"
+                         for c in chunks)
+                  or (not re.search(r"作者|单位|机构|参考文献|author|affiliation|reference",
+                                    query or "", re.I)
+                      and any(classify_section(c) in
+                              ("author_list", "affiliation", "references")
+                              and not (c.get("fields") or [])
+                              for c in chunks)))
+    if not needs_work:
+        return chunks, {"selected": chunks, "uncovered": [], "dropped": [],
+                        "merged": chunks,
+                        "report": {"budget_chars": max_chars,
+                                   "evidence_chars": total_cost,
+                                   "candidate_count": len(chunks),
+                                   "selected_count": len(chunks),
+                                   "covered_groups": [],
+                                   "uncovered_groups": []}}
+    allocation = allocate_evidence(chunks, budget_chars=max_chars)
+    return allocation["selected"], allocation
+
+
+def apply_context_budget(chunks: list, max_chars: int = None,
+                         query: str = "") -> list:
+    selected, _allocation = apply_context_budget_with_report(
+        chunks, max_chars=max_chars, query=query)
+    return selected
 
 
 def _drop_ids(chunks: list) -> list:
@@ -914,19 +958,20 @@ def _adjacent_chunks(collection, chunks: list, head: int = 5) -> list:
         lst.sort(key=lambda c: (c.get("page", 0), c.get("chunk_start", 0), c.get("id", "")))
         for a, b in zip(lst, lst[1:]):
             nxt[a["id"]] = b
-    seen = {c.get("id") for c in chunks}
+    seen = set()
     out = []
     for c in chunks[:head]:
         n = nxt.get(c.get("id"))
-        if n and n["id"] not in seen:
+        if n and (n["id"], c.get("id")) not in seen:
+            # 即使该段已是主命中也保留邻接归属（P1 合并时主命中不降级、
+            # 两种命中类型都记录）；整改前组装按内容去重，不受影响。
             out.append({"id": n["id"], "text": _strip_context(n["text"]),
                         "source": n["source"], "page": n["page"],
                         "chunk_start": n.get("chunk_start", 0),
                         "type": n.get("type", "text"),
-                        # 标记邻接补充片段：上下文预算超限时先砍它，
-                        # 不和融合命中的主片段同等优先（见 apply_context_budget）
-                        "adjacent": True})
-            seen.add(n["id"])
+                        "adjacent": True,
+                        "adjacent_to": c.get("id")})
+            seen.add((n["id"], c.get("id")))
     return out
 
 
@@ -947,6 +992,30 @@ def _per_paper_quota(pool: list, named: list, top_k: int, quota: int = 2) -> lis
             chosen.append(c)
             chosen_ids.add(c.get("id"))
     return chosen[:top_k]
+
+
+def _assemble_p1(candidates: list, query: str = "") -> list:
+    """P1 组装：给候选打归属（名次/命中类型）后合并+分配。
+    开关关时走整改前 _assemble_context（顺序截断）。"""
+    from .p1_retrieval import allocate_evidence, p1_enabled
+    if not p1_enabled("assembly"):
+        return _drop_ids(_assemble_context(candidates))
+    tagged = []
+    for i, c in enumerate(candidates):
+        item = dict(c)
+        if not item.get("attributions"):
+            item["attributions"] = [{
+                "task_id": item.get("subtask_id") or "",
+                "field": item.get("field") or "",
+                "doc_id": item.get("source") or "",
+                "rank": item.get("rank") or i + 1,
+                "hit_type": "adjacent" if item.get("adjacent") else "main",
+                "route": item.get("route") or "direct",
+                "adjacent_to": item.get("adjacent_to"),
+            }]
+        tagged.append(item)
+    allocation = allocate_evidence(tagged, budget_chars=MAX_CONTEXT_CHARS)
+    return _drop_ids(allocation["selected"])
 
 
 def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
@@ -1036,12 +1105,12 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
         # 多篇按篇池已是 top_k 量级，重排 keep 不得小于池子本身
         if len(named) >= 2:
             keep = max(keep, min(top_k, len(fused)))
-        chunks = _drop_ids(_assemble_context(_rerank(query, fused, top_k=keep)))
+        chunks = _assemble_p1(_rerank(query, fused, top_k=keep), query)
     elif mode == "adjacent":
-        chunks = _drop_ids(_assemble_context(
-            fused + _adjacent_chunks(collection, fused, head=10)))
+        chunks = _assemble_p1(
+            fused + _adjacent_chunks(collection, fused, head=10), query)
     else:
-        chunks = _drop_ids(_assemble_context(fused))
+        chunks = _assemble_p1(fused, query)
     status = "degraded" if degradations else ("ok" if chunks else "zero_hit")
     return {"status": status, "chunks": chunks, "store_count": store_count,
             "degradations": degradations}

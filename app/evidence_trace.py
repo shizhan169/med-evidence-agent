@@ -89,8 +89,18 @@ def chunk_descriptor(chunk, block_text, intended=True, rank=None,
     text_sha = _sha256(text)
     chunk_id = chunk.get("chunk_id") or chunk.get("id") or (
         f"{source}-{page}-{chunk.get('chunk_start', 0)}")
+    # P1：全部归属进发送记录（子问/字段/名次/命中类型/原始位置）
+    attributions = [dict(a) for a in (chunk.get("attributions") or [])]
     subtasks = []
-    if chunk.get("subtask_id"):
+    seen_tasks = {}
+    for a in attributions:
+        tid = a.get("task_id") or ""
+        if tid and (tid not in seen_tasks
+                    or (a.get("rank") or 999) < seen_tasks[tid]):
+            seen_tasks[tid] = a.get("rank")
+    subtasks = [{"task_id": tid, "rank": r}
+                for tid, r in sorted(seen_tasks.items())]
+    if not subtasks and chunk.get("subtask_id"):
         subtasks.append({"task_id": chunk["subtask_id"], "rank": rank})
     return {
         "evidence_id": f"{source}#p{page}#{chunk_id}#{text_sha[:12]}",
@@ -99,7 +109,10 @@ def chunk_descriptor(chunk, block_text, intended=True, rank=None,
         "chunk_id": chunk_id,
         "pdf_page": page,
         "subtasks": subtasks,
-        "hit_type": "adjacent" if chunk.get("adjacent") else "main",
+        "attributions": attributions,
+        "locations": [dict(loc) for loc in (chunk.get("locations") or [])],
+        "hit_type": chunk.get("hit_type") or (
+            "adjacent" if chunk.get("adjacent") else "main"),
         "text_sha256": text_sha,
         "block_text": block_text,
         "intended": intended,

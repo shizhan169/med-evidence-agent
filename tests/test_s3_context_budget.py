@@ -55,9 +55,9 @@ def test_budget_caps_planner_merge_and_keeps_anchors():
         texts = [c["text"] for c in kept if c["subtask_id"] == st]
         assert any(t.startswith(f"chunk{st}-0 ") for t in texts)
         assert any(t.startswith(f"chunk{st}-1 ") for t in texts)
-    # 返回保持原顺序
-    idx = [chunks.index(c) for c in kept]
-    assert idx == sorted(idx)
+    # P1：返回为分配顺序（各子任务锚点轮流在前），尾部裁剪先砍上下文
+    first_round = [c["text"][:9] for c in kept[:3]]
+    assert first_round == ["chunkS1-0", "chunkS2-0", "chunkS3-0"]
 
 
 def test_budget_drops_tail_adjacent_before_head_main():

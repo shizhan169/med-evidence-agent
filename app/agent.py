@@ -615,7 +615,12 @@ def _parse_tool_call(raw: str) -> tuple:
 
 
 def _merge_chunks(existing: list, new: list) -> list:
-    """把新检索到的片段并进已有片段，按 (source, page, text) 去重。"""
+    """把新检索到的片段并进已有片段。P1 开时合并保留全部归属
+    （子问/字段/名次/命中类型/原始位置），主命中不降级；关时按
+    (source, page, text) 去重（整改前行为）。"""
+    from .p1_retrieval import merge_evidence, p1_enabled
+    if p1_enabled("assembly"):
+        return merge_evidence(list(existing) + list(new))
     seen = {(str(c.get("source")), str(c.get("page")), str(c.get("text"))) for c in existing}
     out = list(existing)
     for c in new:
@@ -1032,8 +1037,18 @@ def _is_timeout_error(exc: Exception) -> bool:
     return "timed out" in msg or "timeout" in msg
 
 
+def _chunk_identity(chunk):
+    """证据身份键：chunk_id 优先，否则来源+页+原文（缩句后用 full_text）。"""
+    cid = chunk.get("chunk_id") or chunk.get("id")
+    if cid:
+        return ("id", str(cid))
+    return ("loc", str(chunk.get("source")), str(chunk.get("page")),
+            str(chunk.get("full_text") or chunk.get("text")))
+
+
 def answerer_node(state: State):
-    from .rag import (apply_context_budget, build_prompt, build_pubmed_prompt,
+    from .rag import (apply_context_budget, apply_context_budget_with_report,
+                      build_prompt, build_pubmed_prompt,
                       chunk_block, context_budget_chars, pubmed_block)
 
     # 1.4 压缩：prompt 用的历史不是 state["history"] 原样——历史超限时，
@@ -1059,39 +1074,56 @@ def answerer_node(state: State):
     elif state["chunks"]:
         reminder = RETRY_REMINDER
 
+        allocation_box = {}
+
         def make_prompt(budget_chars):
-            # 上下文总预算（S3 跨篇修复）：Planner 多子任务合并的证据
-            # 先按子任务轮转保锚点压进预算（单篇总量本就 ≤12000，
-            # 不受影响）；再走原 Token 预算兜底。state["chunks"] 不动，
-            # 引用校验仍按全部证据来。
-            chunks_for_prompt = apply_context_budget(
+            # P1 组装：合并保留归属后轮流分配直接证据，预算含标签分隔符；
+            # 开关关时 apply_context_budget_with_report 走整改前逻辑。
+            # state["chunks"] 不动，引用校验仍按全部证据来。
+            chunks_for_prompt, allocation = apply_context_budget_with_report(
                 list(state["chunks"]), max_chars=budget_chars,
                 query=state["query"])
-            after_budget = list(chunks_for_prompt)
+            allocation_box["allocation"] = allocation
+            allocation_box["candidate_count"] = len(state["chunks"])
             p = build_prompt(state["query"], chunks_for_prompt,
                              history=prompt_hist)
+            token_trimmed = set()
             while (len(chunks_for_prompt) > 1
                    and harness.estimate_tokens(p) > harness.MAX_PROMPT_TOKENS):
+                token_trimmed.add(_chunk_identity(chunks_for_prompt[-1]))
                 chunks_for_prompt = chunks_for_prompt[:-1]
                 p = build_prompt(state["query"], chunks_for_prompt,
                                  history=prompt_hist)
-            # P0 候选清单：全部候选 + 是否送入 + 未送入原因（裁剪阶段）
-            sent_ids = {id(c) for c in chunks_for_prompt}
-            budget_ids = {id(c) for c in after_budget}
+            # P0 候选清单：全部候选（合并后）+ 是否送入 + 未送入原因。
+            # 送入块用分配后的实际文本（可能缩为最小完整句组），与
+            # prompt 逐字一致，发送边界才能定位。
+            sent_by_id = {_chunk_identity(c): c for c in chunks_for_prompt}
+            dropped_reasons = {}
+            candidates = list(state["chunks"])
+            if allocation:
+                candidates = allocation.get("merged") or candidates
+                dropped_reasons = {d["chunk_id"]: d["reason"]
+                                   for d in allocation.get("dropped") or []}
             ranks, counters = {}, {}
-            for c in state["chunks"]:
+            for c in candidates:
                 key = c.get("subtask_id") or ""
                 counters[key] = counters.get(key, 0) + 1
                 ranks[id(c)] = counters[key]
             descriptors = []
-            for c in state["chunks"]:
-                intended = id(c) in sent_ids
+            for c in candidates:
+                sent_item = sent_by_id.get(_chunk_identity(c))
+                intended = sent_item is not None
                 reason = None
                 if not intended:
-                    reason = ("token_budget_trimmed" if id(c) in budget_ids
-                              else "context_budget_trimmed")
+                    if _chunk_identity(c) in token_trimmed:
+                        reason = "token_budget_trimmed"
+                    else:
+                        reason = dropped_reasons.get(
+                            str(c.get("chunk_id") or c.get("id") or ""),
+                            "context_budget_trimmed")
+                block_item = sent_item if intended else c
                 descriptors.append(evidence_trace.chunk_descriptor(
-                    c, chunk_block(c), intended=intended,
+                    block_item, chunk_block(block_item), intended=intended,
                     rank=ranks[id(c)], not_sent_reason=reason))
             return p, descriptors
     else:
@@ -1123,18 +1155,25 @@ def answerer_node(state: State):
         harness.log_event(harness.get_request_id(), "answerer",
                           "prompt 仍超 Token 预算，降级继续",
                           tokens=harness.estimate_tokens(prompt))
-    if not pubmed_results and budget > 0:
-        kept = apply_context_budget(list(state["chunks"]), max_chars=budget,
-                             query=state["query"])
-        if len(kept) < len(state["chunks"]):
-            degradations = _degrade(
-                {**state, "degradations": degradations},
-                "context_budget_trimmed",
-                f"证据 {len(state['chunks'])} 片段/"
-                f"{sum(len(c.get('text') or '') for c in state['chunks'])} 字符"
-                f" 压到 {len(kept)} 片段/"
-                f"{sum(len(c.get('text') or '') for c in kept)} 字符"
-                f"（预算 {budget}）")
+    if not pubmed_results and budget > 0 and state.get("chunks"):
+        allocation = allocation_box.get("allocation") if state["chunks"] else None
+        if allocation:
+            report = allocation.get("report") or {}
+            if report.get("selected_count", 0) < report.get("candidate_count", 0):
+                degradations = _degrade(
+                    {**state, "degradations": degradations},
+                    "context_budget_trimmed",
+                    f"证据 {report.get('candidate_count')} 片段压到 "
+                    f"{report.get('selected_count')} 片段/"
+                    f"{report.get('evidence_chars')} 字符（预算 {budget}，含标签）")
+            if allocation.get("uncovered"):
+                degradations = _degrade(
+                    {**state, "degradations": degradations},
+                    "p1_uncovered_fields",
+                    "; ".join(
+                        f"{u.get('doc_id')}|{u.get('field')}|{u.get('task_id')}:"
+                        f"{u.get('reason')}"
+                        for u in allocation["uncovered"]))
     route_name = (state.get("route") or {}).get("task_type") or "answerer"
     try:
         with harness.node("answerer"), evidence_trace.pending_evidence(

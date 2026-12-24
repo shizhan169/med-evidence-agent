@@ -132,10 +132,16 @@ def test_parse_tool_call_valid():
 
 # ---------- Executor：合并去重 ----------
 
-def test_merge_chunks_dedups():
+def test_merge_chunks_dedups(monkeypatch):
     a = {"source": "x.pdf", "page": 1, "text": "same"}
     b = {"source": "x.pdf", "page": 2, "text": "same"}
     c = {"source": "x.pdf", "page": 1, "text": "same"}
+    # P1：相同内容合并展示，保留全部原始位置
+    out = agent._merge_chunks([a], [b, c])
+    assert len(out) == 1
+    assert [loc["page"] for loc in out[0]["locations"]] == [1, 2]
+    # 关开关复现整改前去重
+    monkeypatch.setenv("MEDEV_P1_ASSEMBLY", "off")
     out = agent._merge_chunks([a], [b, c])
     assert len(out) == 2
     assert out[0] is a

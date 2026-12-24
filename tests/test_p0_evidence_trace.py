@@ -106,10 +106,13 @@ def test_exact_budget_and_one_char_over(monkeypatch):
     monkeypatch.delenv("MEDEV_EVIDENCE_TRACE", raising=False)
     a = chunk("甲" * 100, page=1, start=0)
     b = chunk("乙" * 100, page=2, start=0)
-    answer_with([a, b], budget=200)  # 恰好满预算：两段都送
+    # P1：预算含引用标签与分隔符，恰好满预算按证据区总成本算
+    from app.p1_retrieval import evidence_block_cost
+    budget = evidence_block_cost(a) + evidence_block_cost(b)
+    answer_with([a, b], budget=budget)  # 恰好满预算：两段都送
     req = last_request()
     assert [e["sent"] for e in req["evidence"]] == [True, True]
-    answer_with([a, chunk("乙" * 101, page=2, start=0)], budget=200)
+    answer_with([a, chunk("乙" * 101, page=2, start=0)], budget=budget)
     req = last_request()  # 多一字符：第二段被裁剪并记原因
     sent = [e for e in req["evidence"] if e["sent"]]
     trimmed = [e for e in req["evidence"] if not e["sent"]]
