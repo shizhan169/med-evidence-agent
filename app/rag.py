@@ -1253,6 +1253,63 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
             "degradations": degradations}
 
 
+def resolve_query_documents(query: str) -> list:
+    """P1 文献解析入口（直检/规划/补检共用）：作者年份过滤+同年消歧。"""
+    from .p1_retrieval import parse_question, resolve_documents
+    collection = get_collection()
+    return resolve_documents(parse_question(query),
+                             _distinct_sources(collection))
+
+
+def retrieve_in_document(source: str, field: str, query: str) -> list:
+    """目标文献内按字段补检一次的检索（不组装、不分配，调用方合并）。
+    与字段检索共用检索词生成；断词粘连补扫只读缓存，不重建主索引。"""
+    from .p1_retrieval import (build_field_queries, field_terms,
+                                parse_question, searchable_text)
+    collection = get_collection()
+    parsed = parse_question(query)
+    fq = next((x for x in build_field_queries(parsed)
+               if x["field"] == field), None)
+    if fq is None:
+        return []
+    v = _vector_chunks(collection, fq["english_query"] or query,
+                       limit=RRF_POOL_PER_SIDE, where={"source": source})
+    k = _keyword_chunks(collection, fq["tokens"] or _query_tokens(query),
+                        limit=RRF_POOL_PER_SIDE, source=source)
+    fused = _rrf_fuse([v, k], top_k=5)
+    seen = {c.get("id") for c in fused}
+    try:
+        _, all_chunks = _get_bm25_index(collection)
+    except Exception:
+        all_chunks = []
+    terms = field_terms(field)
+    extra = [c for c in all_chunks
+             if c.get("source") == source and c.get("id") not in seen
+             and terms and any(t in searchable_text(c.get("text") or "")
+                               for t in terms)]
+    extra.sort(key=lambda c: (c.get("page", 9999), c.get("chunk_start", 0),
+                              str(c.get("id") or "")))
+    out = []
+    for rank, c in enumerate(fused, start=1):
+        item = dict(c)
+        item["attributions"] = [{
+            "task_id": "", "field": field, "doc_id": source, "rank": rank,
+            "hit_type": "main", "route": "gap_refill",
+            "objects": parsed.get("objects") or []}]
+        out.append(item)
+    for j, c in enumerate(extra[:3]):
+        out.append({
+            "id": c.get("id"), "text": _strip_context(c.get("text") or ""),
+            "source": source, "page": c.get("page"),
+            "chunk_start": c.get("chunk_start", 0),
+            "type": c.get("type", "text"),
+            "attributions": [{
+                "task_id": "", "field": field, "doc_id": source,
+                "rank": 90 + j, "hit_type": "main", "route": "gap_refill",
+                "objects": parsed.get("objects") or []}]})
+    return _drop_ids(out)
+
+
 def retrieve(query: str, top_k: int = 10, llm_call=None):
     """混合检索：向量 + BM25 各取候选池 → RRF 融合 → (重排) → 组装。
 

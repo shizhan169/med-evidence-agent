@@ -91,7 +91,7 @@ def _initial_state(query, history, history_summary, retrieval_query,
         "allowed_tools": list(allowed_tools) if allowed_tools is not None else None,
         "forbidden_tools": list(forbidden_tools or []),
         "error_code": "", "retrieval_status": "", "degradations": [],
-        "evidence_pool": [],
+        "evidence_pool": [], "gap_ledger": {"entries": {}},
     }
 
 
@@ -153,6 +153,8 @@ class State(TypedDict):
     degradations: List[dict]
     # S3.3 统一证据池：本地/PubMed/读图证据同一结构（app.s3_quality）
     evidence_pool: List[dict]
+    # P1/P2 共用缺项补检账本 {entries: {doc|field|task: {...}}}
+    gap_ledger: dict
 
 
 # PubMed 引用的格式：PubMed PMID:38395541（冒号后面可带空格，中文冒号也认）
@@ -778,9 +780,12 @@ def executor_node(state: State):
     for st in subtasks:
         if st.get("status") == "running":
             st["status"] = "pending"
+    chunks, tool_calls, degradations, gap_ledger = _gap_refill(
+        state, chunks, tool_calls, degradations,
+        dependency_error=bool(executor_error_code))
     out = {"subtasks": subtasks, "tool_calls": tool_calls, "chunks": chunks,
            "pubmed_results": pubmed_results, "degradations": degradations,
-           "evidence_pool": evidence_pool}
+           "evidence_pool": evidence_pool, "gap_ledger": gap_ledger}
     if executor_error_code and not chunks and not pubmed_results:
         # 全部证据都因空库/依赖失败拿不到：系统故障，不是子任务证据不足拒答
         out.update({"error": executor_error, "error_code": executor_error_code,
@@ -924,6 +929,66 @@ def chart_read_node(state: State):
             "retrieval_status": "ok" if chunks else "zero_hit"}
 
 
+def _gap_refill(state, chunks, tool_calls, degradations,
+                dependency_error=False):
+    """P1 只补检缺项一次（直检/规划共用）。账本在 state.gap_ledger，
+    P2 核查补检共用同一份，不叠加轮数。成功子任务不重执行。"""
+    from .p1_retrieval import GapLedger, p1_enabled, refill_missing
+    ledger = GapLedger.from_dict(state.get("gap_ledger"))
+    if not p1_enabled("gap_refill"):
+        return chunks, tool_calls, degradations, ledger.to_dict()
+    query = state.get("query", "")
+    from .p1_retrieval import parse_question
+    parsed = parse_question(query)
+    if not parsed["paper_refs"] or not parsed["fields"] \
+            or parsed["missing_user_input"] or dependency_error:
+        return chunks, tool_calls, degradations, ledger.to_dict()
+    try:
+        from .rag import resolve_query_documents, retrieve_in_document
+        documents = resolve_query_documents(query)
+    except Exception as e:
+        degradations = _degrade({**state, "degradations": degradations},
+                                "gap_refill_unavailable", e)
+        return chunks, tool_calls, degradations, ledger.to_dict()
+
+    def search_fn(doc, field, q):
+        ctx = harness.get_run_context()
+        if ctx is not None:
+            ctx.reserve_call("tool:local_search")
+        _tool_event("tool_started", "local_search", status="running")
+        timer = harness.Timer()
+        try:
+            with harness.node("retriever"):
+                found = retrieve_in_document(doc, field, q)
+        except BaseException:
+            _tool_event("tool_finished", "local_search", status="error",
+                        elapsed_ms=timer.elapsed_ms())
+            raise
+        _tool_event("tool_finished", "local_search", status="success",
+                    elapsed_ms=timer.elapsed_ms())
+        tool_calls.append({
+            "tool": "local_search",
+            "params": {"query": q, "gap_refill": {"doc": doc, "field": field}},
+            "result": {"count": len(found)}, "success": True,
+            "error": None, "blocked": False})
+        return found
+
+    out = refill_missing(query=query, chunks=chunks, documents=documents,
+                         search_fn=search_fn, ledger=ledger,
+                         dependency_error=dependency_error)
+    for item in out["uncovered"]:
+        degradations = _degrade(
+            {**state, "degradations": degradations},
+            "p1_refill_uncovered",
+            f"{item.get('doc_id')}|{item.get('field')}:{item.get('reason')}")
+    for item in out["skipped"]:
+        if item.get("reason") == "ambiguous_document":
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "ambiguous_document", "同年多篇无法消歧，补检先行消歧未果")
+    return out["chunks"], tool_calls, degradations, out["ledger"].to_dict()
+
+
 def retriever_node(state: State):
     """本地检索节点：零命中返回空 chunks（可拒答）；空库/依赖失败记
     error_code + degradation，终态 error。每次检索都记 local_search
@@ -957,7 +1022,10 @@ def retriever_node(state: State):
     tool_calls.append({"tool": "local_search", "params": {"query": query},
                        "result": {"count": len(chunks)}, "success": True,
                        "error": None, "blocked": False})
+    chunks, tool_calls, degradations, gap_ledger = _gap_refill(
+        state, chunks, tool_calls, list(state.get("degradations") or []))
     return {"chunks": chunks, "tool_calls": tool_calls,
+            "degradations": degradations, "gap_ledger": gap_ledger,
             "retrieval_status": "ok" if chunks else "zero_hit"}
 
 

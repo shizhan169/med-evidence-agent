@@ -902,3 +902,134 @@ def repair_plan(query, subtasks, max_subtasks=5):
                 notes.append(f"comparison_dependencies:{t.get('task_id')}")
         tasks = [t for t in tasks if t not in compare] + compare
     return tasks, notes
+
+
+# ---- 缺项补检账本（P1/P2 共用） ---------------------------------------------
+
+class GapLedger:
+    """缺项重试账本：键 doc|field|task，同一缺项全程只补检一次。
+    P1 检索补检与 P2 核查补检共用同一份（state.gap_ledger 序列化），
+    不得叠加轮数或绕开原调用上限。"""
+
+    def __init__(self, entries=None):
+        self.entries = dict(entries or {})
+
+    @staticmethod
+    def key(doc_id, field, task_id=""):
+        return f"{doc_id}|{field}|{task_id or ''}"
+
+    def try_reserve(self, doc_id, field, task_id="", phase="P1"):
+        key = self.key(doc_id, field, task_id)
+        if key in self.entries:
+            return False
+        self.entries[key] = {"doc_id": doc_id, "field": field,
+                             "task_id": task_id or "", "phase": phase,
+                             "attempts": 1, "status": "reserved"}
+        return True
+
+    def record_outcome(self, doc_id, field, task_id="", status=""):
+        entry = self.entries.get(self.key(doc_id, field, task_id))
+        if entry is not None:
+            entry["status"] = status
+
+    def to_dict(self):
+        return {"entries": {k: dict(v) for k, v in self.entries.items()}}
+
+    @classmethod
+    def from_dict(cls, data):
+        if isinstance(data, cls):
+            return data
+        return cls((data or {}).get("entries") or {})
+
+
+def _has_direct(chunks, doc_id, field, objects=None):
+    for c in chunks or []:
+        if c.get("source") != doc_id:
+            continue
+        atts = c.get("attributions") or [{
+            "task_id": c.get("subtask_id") or "", "field": field,
+            "doc_id": doc_id, "hit_type": "adjacent" if c.get("adjacent")
+            else "main", "objects": objects or []}]
+        for a in atts:
+            if a.get("hit_type") != "main":
+                continue
+            if a.get("field") and a["field"] != field:
+                continue
+            probe = {**a, "field": field,
+                     "objects": a.get("objects") or objects or []}
+            ok, _reason = _direct_status(c, probe)
+            if ok:
+                return True
+    return False
+
+
+def refill_missing(query, chunks, documents, search_fn, ledger,
+                   dependency_error=False, task_id=""):
+    """只补检缺项一次：目标文献内、缺失字段、消歧先行。
+    无文献线索/依赖异常/用户输入缺失/无可执行查询不盲目补检；
+    已通过证据复用不重检。search_fn(doc, field, query)->chunks。"""
+    ledger = GapLedger.from_dict(ledger)
+    parsed = parse_question(query)
+    result = {"chunks": merge_evidence(chunks or []), "refilled": [],
+              "uncovered": [], "skipped": [], "ledger": ledger}
+    if parsed["missing_user_input"]:
+        result["skipped"].append({"reason": "missing_user_input"})
+        return result
+    if dependency_error:
+        result["skipped"].append({"reason": "dependency_error"})
+        return result
+    fields = [f["field"] for f in parsed["fields"]]
+    docs = list(documents or [])
+    if not docs or not fields:
+        result["skipped"].append({"reason": "no_document_clue"})
+        return result
+    ambiguous = [d for d in docs if d.get("status") == "ambiguous"]
+    resolved = [d for d in docs if d.get("status") == "resolved"]
+    if ambiguous and not resolved:
+        # 文献尚未消歧：先查标题与主题（resolve 阶段已做），仍歧义不补检
+        result["skipped"].append({
+            "reason": "ambiguous_document",
+            "documents": [d["source"] for d in ambiguous]})
+        return result
+    for doc in resolved:
+        src = doc["source"]
+        for field in fields:
+            if _has_direct(result["chunks"], src, field,
+                           parsed.get("objects")):
+                continue  # 复用已通过证据
+            if not ledger.try_reserve(src, field, task_id, phase="P1"):
+                result["skipped"].append({
+                    "doc_id": src, "field": field,
+                    "reason": "already_refilled"})
+                continue
+            try:
+                found = search_fn(src, field, query) or []
+            except Exception as e:  # 补检故障记原因，不盲目重试
+                ledger.record_outcome(src, field, task_id,
+                                      status="refill_error")
+                result["uncovered"].append({
+                    "doc_id": src, "field": field,
+                    "reason": "refill_error", "error": str(e)[:200]})
+                continue
+            tagged = []
+            for rank, c in enumerate(found, start=1):
+                item = dict(c)
+                if not item.get("attributions"):
+                    item["attributions"] = [{
+                        "task_id": task_id, "field": field, "doc_id": src,
+                        "rank": rank, "hit_type": "main",
+                        "route": "gap_refill",
+                        "objects": parsed.get("objects") or []}]
+                tagged.append(item)
+            result["chunks"] = merge_evidence(result["chunks"] + tagged)
+            if _has_direct(result["chunks"], src, field,
+                           parsed.get("objects")):
+                ledger.record_outcome(src, field, task_id, status="refilled")
+                result["refilled"].append({"doc_id": src, "field": field})
+            else:
+                ledger.record_outcome(src, field, task_id,
+                                      status="no_direct_evidence")
+                result["uncovered"].append({
+                    "doc_id": src, "field": field,
+                    "reason": "refill_no_direct_evidence"})
+    return result
