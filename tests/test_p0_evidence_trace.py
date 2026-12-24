@@ -233,3 +233,19 @@ def test_prompt_builders_byte_identical_blocks():
                 "journal": "J", "year": "2099", "abstract": "摘要"}]
     pprompt = rag.build_pubmed_prompt("问题？", results)
     assert rag.pubmed_block(results[0]) in pprompt
+
+
+def test_run_response_carries_trace_and_off_removes_it(monkeypatch):
+    """全链路：LangGraph 节点上下文隔离下记录仍回传到响应；关开关无字段。"""
+    monkeypatch.delenv("MEDEV_EVIDENCE_TRACE", raising=False)
+    monkeypatch.setattr(
+        rag, "retrieve",
+        lambda q, top_k=10, llm_call=None: [chunk("虚拟证据：队列 456 人。")])
+    out = agent.run("虚拟问题？", use_pubmed=False)
+    assert out["answer_status"] in ("verified", "partial", "refused")
+    requests = out["evidence_trace"]["requests"]
+    assert any(r["tool"] == "answerer" and
+               any(e["sent"] for e in r["evidence"]) for r in requests)
+    monkeypatch.setenv("MEDEV_EVIDENCE_TRACE", "off")
+    out_off = agent.run("虚拟问题？", use_pubmed=False)
+    assert "evidence_trace" not in out_off

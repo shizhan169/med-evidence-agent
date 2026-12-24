@@ -13,12 +13,17 @@
 import hashlib
 import json
 import os
+import threading
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 SCHEMA_VERSION = "evidence_trace/1.0.0-p0"
 
+# 记录存共享注册表（按 run_id）：LangGraph 节点可能在复制的上下文/
+# 线程中执行，ContextVar 里的 list 追加不会回传到调用方。
+_registry = {}
+_registry_lock = threading.RLock()
 _records = ContextVar("evidence_trace_records", default=None)
 _pending = ContextVar("evidence_trace_pending", default=None)
 _pending_figure = ContextVar("evidence_trace_pending_figure", default=None)
@@ -31,8 +36,19 @@ def enabled():
         "off", "0", "false", "no")
 
 
+def _bucket():
+    run_id = _run_id.get() or "_default"
+    with _registry_lock:
+        return _registry.setdefault(
+            run_id, {"records": [], "attempts": {}})
+
+
 def clear():
-    _records.set([])
+    bucket = _bucket()
+    with _registry_lock:
+        bucket["records"] = []
+        bucket["attempts"] = {}
+    _records.set(bucket["records"])
     _pending.set(None)
     _pending_figure.set(None)
     _attempts.set({})
@@ -40,12 +56,12 @@ def clear():
 
 def begin_run(run_id):
     """新一轮问答开始：清空记录并绑定 run_id（与 harness request_id 同源）。"""
-    clear()
     _run_id.set(run_id)
+    clear()
 
 
 def get_records():
-    return list(_records.get() or [])
+    return list(_bucket()["records"])
 
 
 def _sha256(text):
@@ -138,10 +154,10 @@ def pending_figure(figure_no=None, page=None, source=None, clip=None,
 
 
 def _next_attempt(key):
-    attempts = dict(_attempts.get() or {})
-    attempts[key] = attempts.get(key, 0) + 1
-    _attempts.set(attempts)
-    return attempts[key]
+    bucket = _bucket()
+    with _registry_lock:
+        bucket["attempts"][key] = bucket["attempts"].get(key, 0) + 1
+        return bucket["attempts"][key]
 
 
 def _extract_evidence(prompt, descriptors):
@@ -244,9 +260,8 @@ def record_llm_request(messages, model=None, temperature=0, node=None,
         "figures": [],
         "claims": [],
     }
-    records = list(_records.get() or [])
-    records.append(record)
-    _records.set(records)
+    with _registry_lock:
+        _bucket()["records"].append(record)
     return record
 
 
@@ -285,9 +300,8 @@ def record_figure_request(image_bytes, prompt_text, model=None,
         "figures": [fig],
         "claims": [],
     }
-    records = list(_records.get() or [])
-    records.append(record)
-    _records.set(records)
+    with _registry_lock:
+        _bucket()["records"].append(record)
     return record
 
 
@@ -304,11 +318,10 @@ def record_claims(claims):
     check_result/missing/terminal_status/reason。"""
     if not enabled():
         return None
-    records = list(_records.get() or [])
+    records = _bucket()["records"]
     if not records:
         return None
     records[-1]["claims"] = list(claims or [])
-    _records.set(records)
     return records[-1]
 
 
