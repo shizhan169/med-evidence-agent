@@ -18,7 +18,7 @@ import time
 from typing import TypedDict, List
 
 from .config import CHECKPOINTS_DB, LLM_BASE_URL, LLM_MODEL, PUBMED_CANDIDATE_K, PUBMED_TOP_K, get_api_key, tracing_enabled
-from . import harness
+from . import evidence_trace, harness
 from .memory import MAX_HISTORY_CHARS, MAX_HISTORY_TURNS
 from . import memory
 from .prompts import load_prompt
@@ -955,6 +955,10 @@ def _call_llm(prompt: str) -> str:
     一条告警、降级继续，不掐断。"""
     api_key = get_api_key()
     if not api_key:
+        # 未真正发送也记一条（sent=False），与技术故障分开定位
+        evidence_trace.record_llm_request(
+            [{"role": "user", "content": prompt}], model=LLM_MODEL,
+            node=harness.get_node(), sent=False, error="no_api_key")
         return ""
     # S2：每次真实 LLM 派发前查取消/截止并预留调用预算（重试是新派发，
     # 重新检查；总截止不因重试刷新）。取消/超预算以 BaseException 穿透
@@ -979,15 +983,28 @@ def _call_llm(prompt: str) -> str:
             client = wrap_openai(client)
         except Exception:
             pass
+    messages = [{"role": "user", "content": prompt}]
+    # P0 发送边界：所有拼接/裁剪之后、真正派发之前，从实际请求提取清单
+    trace_record = evidence_trace.record_llm_request(
+        messages, model=LLM_MODEL, temperature=0, node=harness.get_node())
     timer = harness.Timer()
     try:
         resp = client.chat.completions.create(
             model=LLM_MODEL,
-            messages=[{"role": "user", "content": prompt}],
+            messages=messages,
             temperature=0,
         )
+    except Exception as e:
+        evidence_trace.update_record(
+            trace_record, error=f"{type(e).__name__}: {e}"[:200])
+        raise
     finally:
         elapsed = timer.elapsed_ms()
+    usage = getattr(resp, "usage", None)
+    if usage is not None and getattr(usage, "total_tokens", None):
+        evidence_trace.update_record(
+            trace_record, tokens=usage.total_tokens,
+            token_method="provider_usage")
     text = (resp.choices[0].message.content or "").strip()
     tokens = harness.estimate_tokens(prompt) + harness.estimate_tokens(text)
     node = harness.get_node() or "llm"
@@ -1017,7 +1034,7 @@ def _is_timeout_error(exc: Exception) -> bool:
 
 def answerer_node(state: State):
     from .rag import (apply_context_budget, build_prompt, build_pubmed_prompt,
-                      context_budget_chars)
+                      chunk_block, context_budget_chars, pubmed_block)
 
     # 1.4 压缩：prompt 用的历史不是 state["history"] 原样——历史超限时，
     # 只拼最近 2 轮完整内容 + 摘要（memory.prompt_history），较早轮次在摘要里；
@@ -1033,8 +1050,12 @@ def answerer_node(state: State):
         reminder = PUBMED_RETRY_REMINDER
 
         def make_prompt(_budget_chars):
-            return build_pubmed_prompt(state["query"], pubmed_results,
-                                       history=prompt_hist)
+            descriptors = [
+                evidence_trace.pubmed_descriptor(
+                    r, pubmed_block(r), intended=True, rank=i + 1)
+                for i, r in enumerate(pubmed_results)]
+            return (build_pubmed_prompt(state["query"], pubmed_results,
+                                        history=prompt_hist), descriptors)
     elif state["chunks"]:
         reminder = RETRY_REMINDER
 
@@ -1046,6 +1067,7 @@ def answerer_node(state: State):
             chunks_for_prompt = apply_context_budget(
                 list(state["chunks"]), max_chars=budget_chars,
                 query=state["query"])
+            after_budget = list(chunks_for_prompt)
             p = build_prompt(state["query"], chunks_for_prompt,
                              history=prompt_hist)
             while (len(chunks_for_prompt) > 1
@@ -1053,7 +1075,25 @@ def answerer_node(state: State):
                 chunks_for_prompt = chunks_for_prompt[:-1]
                 p = build_prompt(state["query"], chunks_for_prompt,
                                  history=prompt_hist)
-            return p
+            # P0 候选清单：全部候选 + 是否送入 + 未送入原因（裁剪阶段）
+            sent_ids = {id(c) for c in chunks_for_prompt}
+            budget_ids = {id(c) for c in after_budget}
+            ranks, counters = {}, {}
+            for c in state["chunks"]:
+                key = c.get("subtask_id") or ""
+                counters[key] = counters.get(key, 0) + 1
+                ranks[id(c)] = counters[key]
+            descriptors = []
+            for c in state["chunks"]:
+                intended = id(c) in sent_ids
+                reason = None
+                if not intended:
+                    reason = ("token_budget_trimmed" if id(c) in budget_ids
+                              else "context_budget_trimmed")
+                descriptors.append(evidence_trace.chunk_descriptor(
+                    c, chunk_block(c), intended=intended,
+                    rank=ranks[id(c)], not_sent_reason=reason))
+            return p, descriptors
     else:
         return {"draft": REFUSAL}
     subtasks = state.get("subtasks") or []
@@ -1077,7 +1117,8 @@ def answerer_node(state: State):
         # 重答：提醒模型只引用本次提供的依据，上一轮就是引用错了才回来的
         sub_suffix += reminder
     budget = context_budget_chars()
-    prompt = make_prompt(budget) + sub_suffix
+    prompt, descriptors = make_prompt(budget)
+    prompt = prompt + sub_suffix
     if harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS:
         harness.log_event(harness.get_request_id(), "answerer",
                           "prompt 仍超 Token 预算，降级继续",
@@ -1094,8 +1135,10 @@ def answerer_node(state: State):
                 f" 压到 {len(kept)} 片段/"
                 f"{sum(len(c.get('text') or '') for c in kept)} 字符"
                 f"（预算 {budget}）")
+    route_name = (state.get("route") or {}).get("task_type") or "answerer"
     try:
-        with harness.node("answerer"):
+        with harness.node("answerer"), evidence_trace.pending_evidence(
+                descriptors, budget_chars=budget, route=route_name):
             draft = _call_llm(prompt)
     except Exception as e:
         print(f"[answerer] LLM 调用失败：{e}")
@@ -1110,7 +1153,8 @@ def answerer_node(state: State):
                 "off", "0", "false", "no")
         if _is_timeout_error(e) and retry_enabled:
             reduced = max(4000, budget // 2) if budget > 0 else 6000
-            retry_prompt = make_prompt(reduced) + sub_suffix
+            retry_prompt, retry_descriptors = make_prompt(reduced)
+            retry_prompt = retry_prompt + sub_suffix
             degradations = _degrade(
                 {**state, "degradations": degradations},
                 "answerer_timeout_retry",
@@ -1118,7 +1162,9 @@ def answerer_node(state: State):
                 f"缩减上下文预算到 {reduced} 字符重试一次"
                 f"（Prompt {len(retry_prompt)} 字符）")
             try:
-                with harness.node("answerer"):
+                with harness.node("answerer"), evidence_trace.pending_evidence(
+                        retry_descriptors, budget_chars=reduced,
+                        route=route_name):
                     draft = _call_llm(retry_prompt)
                 prompt = retry_prompt
             except Exception as e2:
@@ -1778,6 +1824,14 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
     }
     from .s3_quality import (evidence_pool_from_chunks,
                              evidence_pool_from_pubmed, s3_quality_enabled)
+    if evidence_trace.enabled():
+        records = evidence_trace.annotate_cited(
+            evidence_trace.get_records(), actual)
+        if records:
+            response["evidence_trace"] = {
+                "schema_version": evidence_trace.SCHEMA_VERSION,
+                "requests": records,
+            }
     if s3_quality_enabled():
         # 对外只展示实际采用且通过核查的依据（S3.3）
         cited_keys = {(str(c.get("source")), str(c.get("page")))
@@ -1882,6 +1936,7 @@ def run(query: str, history=None, thread_id=None, use_pubmed: bool = True,
         or harness.new_request_id()
     if ctx is None:
         ctx = harness.RunContext(rid, session_id=thread_id or "")
+    evidence_trace.begin_run(rid)
     budget = ctx.token_budget or harness.TokenBudget()
     ctx.token_budget = budget
     timer = harness.Timer()

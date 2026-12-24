@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from .config import VLM_BASE_URL, VLM_MODEL, get_vlm_api_key
+from . import evidence_trace
 from .prompts import load_prompt
 
 # 图注行的开头格式（和 ingest._extract_captions、tools._FIGURE_RE 一致）：
@@ -215,6 +216,21 @@ def call_vlm(image_bytes, question, caption="", vlm_call=None):
     """调 VLM 读一张图。vlm_call 是注入的调用函数（测试用假 VLM），
     不传时用真实 Qwen-VL。返回 VLM 的原始回答文本。"""
     prompt = _chart_reader_prompt(question, caption)
+    # P0 发送边界：记录实际图像摘要与提示词（不存 base64）
+    trace_record = evidence_trace.record_figure_request(
+        image_bytes, prompt, model=VLM_MODEL,
+        transport="real" if vlm_call is None else "fake")
+    try:
+        return _call_vlm_inner(image_bytes, prompt, vlm_call)
+    except Exception as e:
+        evidence_trace.update_record(
+            trace_record, error=f"{type(e).__name__}: {e}"[:200])
+        if trace_record and trace_record.get("figures"):
+            trace_record["figures"][0]["read_status"] = "error"
+        raise
+
+
+def _call_vlm_inner(image_bytes, prompt, vlm_call):
     if vlm_call is None:
         # 真实 VLM 出网前统一权限校验；注入的假 vlm_call 是测试替身，不出网。
         from .tools import assert_tool_allowed
@@ -269,11 +285,21 @@ def read_chart(pdf_path, page, figure_no, question, caption="",
         return {"available": False, "reason": f"渲染页面失败：{e}",
                 "source": source, "page": page, "figure_no": str(figure_no)}
     try:
-        reading = call_vlm(image_bytes, question, caption=caption, vlm_call=vlm_call)
+        with evidence_trace.pending_figure(
+                figure_no=figure_no, page=page, source=source,
+                clip=clip, caption=caption):
+            reading = call_vlm(image_bytes, question, caption=caption,
+                               vlm_call=vlm_call)
     except Exception as e:
         return {"available": False, "reason": f"VLM 调用失败：{e}",
                 "source": source, "page": page, "figure_no": str(figure_no)}
     verification = verify_reading(reading, caption)
+    records = evidence_trace.get_records()
+    if records and records[-1].get("figures"):
+        records[-1]["figures"][0]["read_status"] = (
+            "verified" if verification.get("verified") else "downgraded")
+        records[-1]["figures"][0]["downgraded"] = bool(
+            extract_numbers(reading)) and not verification["verified"]
     downgraded = bool(extract_numbers(reading)) and not verification["verified"]
     return {
         "available": True,

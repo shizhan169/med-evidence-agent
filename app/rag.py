@@ -1058,13 +1058,19 @@ def retrieve(query: str, top_k: int = 10, llm_call=None):
     return retrieve_with_status(query, top_k=top_k, llm_call=llm_call)["chunks"]
 
 
+def chunk_block(chunk: dict) -> str:
+    """单个证据片段在 prompt 中的精确序列化块（P0 发送边界记录用，
+    与 build_prompt 拼接逐字一致）。"""
+    return f"{chunk['text']}\n{format_citation(chunk)}"
+
+
 def build_prompt(query: str, chunks: list, history: list = None) -> str:
     """拼回答员的 prompt。history 是最近几轮对话
     [{"role": "user"/"assistant", "content": ...}]，只用来理解追问里的指代
     （比如“那白质呢”里的“白质”指什么）；回答的依据只能是本次提供的
     文献片段，不能引用历史里的页码——历史里的引用可能不在本次检索结果里，
     核查员会按本次片段校验，引用了就会判错。"""
-    context = "\n\n".join([f"{c['text']}\n{format_citation(c)}" for c in chunks])
+    context = "\n\n".join([chunk_block(c) for c in chunks])
     history_text = ""
     if history:
         lines = []
@@ -1088,21 +1094,24 @@ def format_pubmed_citation(result: dict) -> str:
     return f"PubMed PMID:{result.get('pmid', '?')}"
 
 
+def pubmed_block(result: dict) -> str:
+    """单篇 PubMed 结果在 prompt 中的精确序列化块（P0 记录用）。"""
+    return (
+        f"标题：{result.get('title', '')}\n"
+        f"作者：{result.get('authors', '')}\n"
+        f"期刊：{result.get('journal', '')}（{result.get('year', '')}）\n"
+        f"摘要：{result.get('abstract', '')}\n"
+        f"引用：{format_pubmed_citation(result)}"
+    )
+
+
 def build_pubmed_prompt(query: str, results: list, history: list = None) -> str:
     """拼 PubMed 回答员的 prompt。results 是 search_pubmed 返回的文章列表，
     每篇只给标题/作者/期刊年份/摘要片段（600 字内），引用格式是
     PubMed PMID:xxxxxxxx。history 只用来理解追问里的指代，引用只能来自
     本次提供的 PubMed 文章，不能引用历史里的 PMID/页码——历史里的引用
     可能不在本次 PubMed 返回结果里，核查员会按本次结果校验，引用了就会判错。"""
-    blocks = []
-    for r in results:
-        blocks.append(
-            f"标题：{r.get('title', '')}\n"
-            f"作者：{r.get('authors', '')}\n"
-            f"期刊：{r.get('journal', '')}（{r.get('year', '')}）\n"
-            f"摘要：{r.get('abstract', '')}\n"
-            f"引用：{format_pubmed_citation(r)}"
-        )
+    blocks = [pubmed_block(r) for r in results]
     context = "\n\n".join(blocks)
     history_text = ""
     if history:
