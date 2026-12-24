@@ -451,9 +451,14 @@ def _qualitative_content(fact, claims):
             consumed = consumed.replace(term, " " * len(term))
     best = ("needs_review", ["qualitative_undecidable"],
             sorted(bigrams)[:6], None)
+    any_subject = False
     for idx, claim in enumerate(claims):
         masked = _mask(claim["text"])
         hits = {b for b in bigrams if b in masked}
+        fact_chars = {c for c in text if "一" <= c <= "鿿"} - set("的了是在和与对为")
+        if hits or any(term in masked for term, _ in fact_terms) or \
+                len(fact_chars & set(masked)) >= 2:
+            any_subject = True
         subject_ok = (len(hits) >= 2 or not bigrams
                       or len(hits) / max(len(bigrams), 1) >= 0.4)
         latin_ok = all(w in masked.lower() for w in latin)
@@ -472,6 +477,8 @@ def _qualitative_content(fact, claims):
             # 无方向/评价词的定性事实：主体重合不等于结论一致，待审
             best = ("needs_review", ["qualitative_no_direction_term"],
                     [], idx)
+    if not any_subject:
+        return "fail", ["qualitative_missing"], sorted(bigrams)[:6], None
     return best
 
 
@@ -628,6 +635,12 @@ def score_record_v2(question, result=None, adjudications=None):
                 reasons = reasons + ["missing_local_citation"]
         elif content == "needs_review":
             verdict = "needs_review"
+            group_sources = {e[0] for g in groups for e in g}
+            if claim_cites and group_sources and not any(
+                    a[0] in group_sources for a in claim_cites) and any(
+                    r.startswith("entity_unconfirmed") for r in reasons):
+                verdict = "fail"
+                reasons = reasons + ["cross_paper_borrowing"]
         else:
             verdict = "fail"
         adj = adjudications.get(fid) or {}
