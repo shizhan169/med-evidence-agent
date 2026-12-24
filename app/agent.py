@@ -1839,6 +1839,9 @@ def _p2_summary(result):
         "actual_citations": result.get("actual_citations") or [],
         "unverified_additional": result.get(
             "unverified_additional") or [],
+        "format_ok": result.get("format_ok"),
+        "declared_missing": result.get("declared_missing") or [],
+        "refusal_flag": result.get("refusal_flag"),
     }
 
 

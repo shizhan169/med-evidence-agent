@@ -90,6 +90,12 @@ def build_sent_evidence(chunks, pubmed_results=None, figure=None):
 
 # ---- 所问字段（核心单元） ---------------------------------------------------
 
+_FIELD_SYNONYMS = {v: k for k, v in {
+    "sample_size": "样本量", "age": "年龄", "sex": "性别",
+    "cohort": "队列/数据集", "followup": "随访", "outcome": "结局/变量",
+    "method": "模型/方法", "result": "结果", "limitation": "局限",
+    "figure": "图表", "authors": "作者", "affiliation": "单位",
+    "references": "参考文献"}.items()}
 _FIELD_ZH = {
     "sample_size": "样本量", "age": "年龄", "sex": "性别",
     "cohort": "队列/数据集", "followup": "随访", "outcome": "结局/变量",
@@ -237,7 +243,9 @@ def _norm_claim(raw, idx, background=False, field="", doc_id="",
     return {
         "claim_id": str(raw.get("claim_id") or f"c{idx}"),
         "task_id": str(raw.get("task_id") or task_id or ""),
-        "field": str(raw.get("field") or field or ""),
+        "field": _FIELD_SYNONYMS.get(
+            str(raw.get("field") or field or "").strip(),
+            str(raw.get("field") or field or "").strip()),
         "doc_id": str(raw.get("doc_id") or doc_id or ""),
         "text": str(raw.get("text") or raw.get("conclusion") or "").lstrip(),
         "object": str(raw.get("object") or raw.get("subject") or ""),
@@ -629,9 +637,11 @@ def _supports(claim, ev_list):
             reasons.append("unit_mismatch")
     # 对象/限定/时间标记：结论声明的标记在数值语境中缺失且对立标记在场
     context = sentence_context or ev_low
+    marker_scope = _norm_text(" ".join(
+        str(claim.get(k) or "") for k in ("object", "time", "qualifiers")))
     for side_a, side_b in _MARKER_PAIRS:
         for mine, opposite in ((side_a, side_b), (side_b, side_a)):
-            if _marker_present(mine, scope_low) and \
+            if _marker_present(mine, marker_scope) and \
                     not _marker_present(mine, context) and \
                     _marker_present(opposite, context):
                 reasons.append("qualifier_mismatch")
@@ -662,6 +672,13 @@ def _supports(claim, ev_list):
     # 图表：图号/面板/指标所在面板段
     fig_no = str(claim.get("figure_no") or "")
     panel = str(claim.get("panel") or "").strip().upper()
+    is_chart_claim = (claim.get("field") == "figure"
+                      or any(e.get("source_type") == "chart"
+                             for e in ev_list)
+                      or bool(re.search(r"图\s*\d|figure\s*\d|面板|panel",
+                                        claim.get("text") or "", re.I)))
+    if not is_chart_claim:
+        fig_no, panel = "", ""
     if fig_no:
         if not re.search(rf"(?:figure|fig\.|图)\s*{re.escape(fig_no)}\b",
                          ev_low) and not any(
@@ -1142,6 +1159,10 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
                               "label": "未核实附加断言",
                               "reason": "unverified_additional",
                               "status": "missing", "claim_ids": []}]
+    if status == "refused" and verified and not missing_user_input:
+        # 有已核查结论（如歧义文献下单篇结论）不得整题拒答丢弃：
+        # 保留可核实部分，缺项标歧义/未覆盖
+        status = "partial"
     if status == "refused":
         verified_render, bg_render = [], []
     else:
