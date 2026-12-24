@@ -182,6 +182,14 @@ def test_assemble_keeps_first_even_if_over_budget():
     assert rag._assemble_context(chunks, max_chars=100) == chunks
 
 
+def test_assemble_skips_oversized_chunk_and_fills_gap_in_order():
+    chunks = [{"source": "trial.pdf", "page": i, "text": "x" * n}
+              for i, n in enumerate([70, 40, 25, 5, 1])]
+    # 长段放不下时，仍保留后面放得下的证据，不重复、不超预算。
+    out = rag._assemble_context(chunks[:3] + chunks[2:], max_chars=100)
+    assert out == [chunks[0], chunks[2], chunks[3]]
+
+
 def test_assemble_empty():
     assert rag._assemble_context([]) == []
 

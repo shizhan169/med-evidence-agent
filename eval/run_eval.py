@@ -139,6 +139,25 @@ def citation_status(citations: list, expected_sources: list):
     return "partial", per_source
 
 
+def _local_page_hits(facts, result, score):
+    """按事实比较候选页、生成本次草稿的页、正文引用页。只诊断页码，不计分。"""
+    chunks = result.get("candidate_chunks")
+    indices = (result.get("trace") or {}).get("prompt_chunk_indices")
+    if not isinstance(chunks, list) or not isinstance(indices, list):
+        return None  # 旧记录、PubMed 或生成失败，无法确定本地上下文
+    if any(type(i) is not int or not 0 <= i < len(chunks) for i in indices):
+        return None
+    candidates = [scoring._citation_key(c) for c in chunks]
+    prompt = [candidates[i] for i in indices]
+    return [
+        {"id": fact.get("id"),
+         "retrieved": scoring._fact_evidence_covered(fact, candidates),
+         "in_prompt": scoring._fact_evidence_covered(fact, prompt),
+         "cited": judgment["evidence_covered"]}
+        for fact, judgment in zip(facts, score["required_facts"])
+    ]
+
+
 def evaluate_result(q: dict, result: dict, route: dict = None,
                     elapsed: float = None) -> dict:
     """一次响应 -> 评测记录。route/elapsed 旧参数仅作显式注入兼容；
@@ -198,6 +217,7 @@ def evaluate_result(q: dict, result: dict, route: dict = None,
         "actual_citations": actual,
         "candidate_citations": result.get("candidate_citations") or [],
         "candidate_chunks": result.get("candidate_chunks") or [],
+        "local_page_hits": _local_page_hits(q["required_facts"], result, score),
         # citations 兼容字段 = 实际引用
         "citations": actual,
         "route": actual_route,

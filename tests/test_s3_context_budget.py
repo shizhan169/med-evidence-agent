@@ -87,6 +87,75 @@ def _answerer_state(chunks):
             "pubmed_results": [], "degradations": []}
 
 
+def test_only_pages_in_final_prompt_can_verify(monkeypatch):
+    chunks = [{"source": "trial.pdf", "page": i, "text": str(i) * n}
+              for i, n in enumerate([70, 40, 25], 1)]
+    monkeypatch.setenv("MEDEV_CONTEXT_BUDGET_CHARS", "100")
+    state = _answerer_state(chunks)
+    prompts = []
+
+    def fake_llm(prompt):
+        prompts.append(prompt)
+        return "结果见 [来源：trial.pdf p.2]。" if len(prompts) == 1 else "结果见 [来源：trial.pdf p.3]。"
+
+    monkeypatch.setattr(agent, "_call_llm", fake_llm)
+    state.update(agent.answerer_node(state))
+    assert "trial.pdf p.2" not in prompts[0]
+    state.update(agent.verifier_node(state))
+    assert state["retry"] and state["retry_target"] == "answerer"
+    state.update(agent.answerer_node(state))
+    state.update(agent.verifier_node(state))
+    result = agent._to_response(state)
+    assert result["answer_status"] == "verified"
+    assert result["trace"]["prompt_chunk_indices"] == [0, 2]
+    assert result["candidate_chunks"] == chunks
+    assert result["actual_citations"] == [{"source": "trial.pdf", "page": 3}]
+
+
+def test_timeout_uses_only_reduced_prompt_for_citations(monkeypatch):
+    state = _answerer_state([_chunk(i, "S1", n=3000) for i in (1, 2)])
+    monkeypatch.setenv("MEDEV_CONTEXT_BUDGET_CHARS", "8000")
+    prompts = []
+
+    def fake_llm(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise TimeoutError("timed out")
+        return "结果见 [来源：2022-S1-paper.pdf p.2]。"
+
+    monkeypatch.setattr(agent, "_call_llm", fake_llm)
+    state.update(agent.answerer_node(state))
+    assert "chunkS1-2" in prompts[0] and "chunkS1-2" not in prompts[1]
+    assert agent.verifier_node(state)["retry"]
+    assert state["prompt_chunk_indices"] == [0]
+
+
+def test_refusal_never_carries_an_unseen_page_into_history():
+    state = _answerer_state([_chunk(i, "S1") for i in (1, 2)])
+    state["prompt_chunk_indices"] = [0]
+    for page in (1, 2):
+        draft = f"根据现有文献无法回答。片段未提供结果 [来源：202{page}-S1-paper.pdf p.{page}]。"
+        out = agent.verifier_node({**state, "draft": draft})
+        assert out["answer_status"] == "refused" and not out["retry"]
+        assert out["final"] == (draft if page == 1 else agent.REFUSAL)
+        assert out["history"][-1]["content"] == out["final"]
+
+
+def test_token_trim_does_not_attribute_hidden_same_page_chunk(monkeypatch):
+    chunks = [{"source": "trial.pdf", "page": 1, "text": text, "chunk_id": text}
+              for text in ("first", "hidden")]
+    state = _answerer_state(chunks)
+    monkeypatch.setenv("MEDEV_S3_QUALITY", "on")
+    monkeypatch.setattr(agent.harness, "MAX_PROMPT_TOKENS", 1)
+    monkeypatch.setattr(agent, "_call_llm", lambda _: "结果见 [来源：trial.pdf p.1]。")
+    state.update(agent.answerer_node(state))
+    state.update(agent.verifier_node(state))
+    result = agent._to_response(state)
+    assert result["answer_status"] == "verified"
+    assert [e["chunk_id"] for e in result["evidence"]] == ["first"]
+    assert result["trace"]["prompt_chunk_indices"] == [0]
+
+
 def test_answerer_timeout_retries_once_with_reduced_context(monkeypatch):
     prompts = []
 

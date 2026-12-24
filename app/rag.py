@@ -74,7 +74,7 @@ RRF_K = 60
 # 每路先取的候选池：RRF 融合需要比 top_k 大的池子才有意义，取 15+15。
 RRF_POOL_PER_SIDE = 15
 # 上下文组装：返回给回答员的片段总长度预算（字符数），约 10 个片段；
-# 超了按相关性顺序截断，排在前面的优先保留。
+# 按相关性顺序装入，跳过放不下的片段。
 MAX_CONTEXT_CHARS = 12000
 # S3 默认检索模式（离线对照后定，见 S3 报告；MEDEV_S3_RETRIEVAL 可覆盖回退）
 # 离线对照：按篇/全局 rrf10+邻接(前10) 43/71 事实、19/36 整题、救5伤0（vs rrf10 38/71、16/36）；
@@ -546,9 +546,8 @@ def _assemble_context(chunks: list, max_chars: int = MAX_CONTEXT_CHARS) -> list:
     """上下文组装：去重 + 长度预算。
     去重：同一 (source, page, text) 只留第一次出现的（RRF 已按 id 去重，
     这里防的是不同 id 但内容相同的片段）。
-    预算：总长度超了就按相关性顺序截断，排在前面的优先保留；第一个片段
-    再长也保留（不能返回空）。
-    相邻证据补充还没做（2.1 明确可选）：要做时按 chunk_start 找相邻片段。"""
+    预算：优先保留靠前的片段，放不下时继续尝试后面的短片段。
+    第一个片段再长也保留（不能返回空）。"""
     seen = set()
     out = []
     total = 0
@@ -559,7 +558,7 @@ def _assemble_context(chunks: list, max_chars: int = MAX_CONTEXT_CHARS) -> list:
         seen.add(key)
         n = len(c.get("text") or "")
         if out and total + n > max_chars:
-            break
+            continue
         out.append(c)
         total += n
     return out
@@ -585,7 +584,14 @@ def context_budget_chars() -> int:
 
 def apply_context_budget(chunks: list, max_chars: int = None,
                          query: str = "") -> list:
-    """把合并后的证据片段压进总预算，保留引用锚点、按相关性降级。
+    """离线分析与回答员共用同一套片段选择逻辑。"""
+    chunks = list(chunks or [])
+    return [chunks[i] for i in context_budget_indices(chunks, max_chars, query)]
+
+
+def context_budget_indices(chunks: list, max_chars: int = None,
+                           query: str = "") -> list[int]:
+    """返回预算内的片段下标，保留引用锚点、按相关性降级。
 
     背景：单次 retrieve 有 _assemble_context 的 12000 字符上限，但
     Planner 路径每个子任务各检索一份、executor 合并去重后没有总上限，
@@ -603,18 +609,13 @@ def apply_context_budget(chunks: list, max_chars: int = None,
     - 其余按有效名次轮转：非邻接用组内名次；邻接片段是补主片段
       下文的，名次按它在组内邻接序列中的位置 +2 惩罚——邻接头部
       （补排名靠前主片段的）仍可竞争，尾部邻接先被砍。
-    - 贪心装入：装不下的跳过、继续试更小的，不像 _assemble_context
-      那样一超就 break（合并列表末尾常是最后一个子任务的证据，
-      break/从尾砍会整段丢掉一篇）。
-    - 返回保持原顺序，Prompt 里的引用锚点位置不变；state 里的
-      chunks 不动，核查仍按全部证据校验。
-    max_chars<=0 表示关闭预算，原样返回。"""
+    - 贪心装入：装不下的跳过、继续试更小的，返回顺序与原候选一致。
+    max_chars<=0 表示关闭预算，返回全部下标。"""
     if max_chars is None:
         max_chars = context_budget_chars()
-    chunks = list(chunks or [])
     total = sum(len(c.get("text") or "") for c in chunks)
     if max_chars <= 0 or total <= max_chars:
-        return chunks
+        return list(range(len(chunks)))
     use_subtask = any(c.get("subtask_id") for c in chunks)
 
     def group_key(c):
@@ -684,7 +685,7 @@ def apply_context_budget(chunks: list, max_chars: int = None,
             continue
         kept_idx.add(i)
         used += n
-    return [c for i, c in enumerate(chunks) if i in kept_idx]
+    return sorted(kept_idx)
 
 
 def _drop_ids(chunks: list) -> list:

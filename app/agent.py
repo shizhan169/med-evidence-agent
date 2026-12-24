@@ -91,13 +91,15 @@ def _initial_state(query, history, history_summary, retrieval_query,
         "allowed_tools": list(allowed_tools) if allowed_tools is not None else None,
         "forbidden_tools": list(forbidden_tools or []),
         "error_code": "", "retrieval_status": "", "degradations": [],
-        "evidence_pool": [],
+        "evidence_pool": [], "prompt_chunk_indices": None,
     }
 
 
 class State(TypedDict):
     query: str
     chunks: List[dict]
+    # 生成当前草稿的本地片段在 chunks 中的下标，按入模顺序。无本地草稿为 None。
+    prompt_chunk_indices: List[int] | None
     draft: str
     final: str
     # 最终状态（原 verified 布尔字段改名）：verified / partial / refused / error。
@@ -1016,46 +1018,21 @@ def _is_timeout_error(exc: Exception) -> bool:
 
 
 def answerer_node(state: State):
-    from .rag import (apply_context_budget, build_prompt, build_pubmed_prompt,
-                      context_budget_chars)
+    from .rag import (build_prompt, build_pubmed_prompt, context_budget_chars,
+                      context_budget_indices)
 
     # 1.4 压缩：prompt 用的历史不是 state["history"] 原样——历史超限时，
     # 只拼最近 2 轮完整内容 + 摘要（memory.prompt_history），较早轮次在摘要里；
     # 没摘要时原样返回，和原来一模一样。
     if state.get("error_code"):
-        return {"draft": f"[系统故障] {state.get('error') or state['error_code']}"}
+        return {"draft": f"[系统故障] {state.get('error') or state['error_code']}",
+                "prompt_chunk_indices": None}
     prompt_hist = memory.prompt_history(state.get("history") or [], state.get("history_summary") or [])
     pubmed_results = state.get("pubmed_results") or []
+    chunks = state.get("chunks") or []
     degradations = list(state.get("degradations") or [])
-    if pubmed_results:
-        # PubMed 路径：只用 PubMed 返回的文章回答，本地片段不用——两种引用
-        # 体系（PubMed PMID / 本地论文 p.页码）不混在一道答案里，核查也只认 PMID
-        reminder = PUBMED_RETRY_REMINDER
-
-        def make_prompt(_budget_chars):
-            return build_pubmed_prompt(state["query"], pubmed_results,
-                                       history=prompt_hist)
-    elif state["chunks"]:
-        reminder = RETRY_REMINDER
-
-        def make_prompt(budget_chars):
-            # 上下文总预算（S3 跨篇修复）：Planner 多子任务合并的证据
-            # 先按子任务轮转保锚点压进预算（单篇总量本就 ≤12000，
-            # 不受影响）；再走原 Token 预算兜底。state["chunks"] 不动，
-            # 引用校验仍按全部证据来。
-            chunks_for_prompt = apply_context_budget(
-                list(state["chunks"]), max_chars=budget_chars,
-                query=state["query"])
-            p = build_prompt(state["query"], chunks_for_prompt,
-                             history=prompt_hist)
-            while (len(chunks_for_prompt) > 1
-                   and harness.estimate_tokens(p) > harness.MAX_PROMPT_TOKENS):
-                chunks_for_prompt = chunks_for_prompt[:-1]
-                p = build_prompt(state["query"], chunks_for_prompt,
-                                 history=prompt_hist)
-            return p
-    else:
-        return {"draft": REFUSAL}
+    if not pubmed_results and not chunks:
+        return {"draft": REFUSAL, "prompt_chunk_indices": []}
     subtasks = state.get("subtasks") or []
     sub_suffix = ""
     if subtasks:
@@ -1075,25 +1052,32 @@ def answerer_node(state: State):
             )
     if state.get("retries", 0) > 0:
         # 重答：提醒模型只引用本次提供的依据，上一轮就是引用错了才回来的
-        sub_suffix += reminder
+        sub_suffix += PUBMED_RETRY_REMINDER if pubmed_results else RETRY_REMINDER
+
+    def make_prompt(budget_chars):
+        if pubmed_results:
+            p = build_pubmed_prompt(state["query"], pubmed_results, history=prompt_hist)
+            return p + sub_suffix, None
+        # 只记下标，保留完整候选供离线复核。字符和 Token 两次裁剪共用同一份列表。
+        indices = context_budget_indices(chunks, budget_chars, state["query"])
+        while True:
+            p = build_prompt(state["query"], [chunks[i] for i in indices],
+                             history=prompt_hist)
+            if len(indices) <= 1 or harness.estimate_tokens(p) <= harness.MAX_PROMPT_TOKENS:
+                return p + sub_suffix, indices
+            indices.pop()
+
     budget = context_budget_chars()
-    prompt = make_prompt(budget) + sub_suffix
+    prompt, indices = make_prompt(budget)
     if harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS:
         harness.log_event(harness.get_request_id(), "answerer",
                           "prompt 仍超 Token 预算，降级继续",
                           tokens=harness.estimate_tokens(prompt))
-    if not pubmed_results and budget > 0:
-        kept = apply_context_budget(list(state["chunks"]), max_chars=budget,
-                             query=state["query"])
-        if len(kept) < len(state["chunks"]):
-            degradations = _degrade(
-                {**state, "degradations": degradations},
-                "context_budget_trimmed",
-                f"证据 {len(state['chunks'])} 片段/"
-                f"{sum(len(c.get('text') or '') for c in state['chunks'])} 字符"
-                f" 压到 {len(kept)} 片段/"
-                f"{sum(len(c.get('text') or '') for c in kept)} 字符"
-                f"（预算 {budget}）")
+    if indices is not None and len(indices) < len(chunks):
+        degradations = _degrade(
+            state, "context_budget_trimmed",
+            f"证据 {len(chunks)} 片段/{sum(len(c.get('text') or '') for c in chunks)} 字符"
+            f" 压到 {len(indices)} 片段/{sum(len(chunks[i].get('text') or '') for i in indices)} 字符")
     try:
         with harness.node("answerer"):
             draft = _call_llm(prompt)
@@ -1110,7 +1094,7 @@ def answerer_node(state: State):
                 "off", "0", "false", "no")
         if _is_timeout_error(e) and retry_enabled:
             reduced = max(4000, budget // 2) if budget > 0 else 6000
-            retry_prompt = make_prompt(reduced) + sub_suffix
+            retry_prompt, indices = make_prompt(reduced)
             degradations = _degrade(
                 {**state, "degradations": degradations},
                 "answerer_timeout_retry",
@@ -1127,8 +1111,8 @@ def answerer_node(state: State):
     if not draft:
         # 无 key 或调用失败：不编造答案，明确告诉用户只生成了 prompt
         return {"draft": f"[待接 LLM] 已生成 Prompt（{len(prompt)} 字符），请在 .env 填入 QWEN_API_KEY 或 DEEPSEEK_API_KEY 后重试。",
-                "degradations": degradations}
-    return {"draft": draft, "degradations": degradations}
+                "degradations": degradations, "prompt_chunk_indices": None}
+    return {"draft": draft, "degradations": degradations, "prompt_chunk_indices": indices}
 
 
 def _append_turn_to_history(state: State, final: str) -> dict:
@@ -1196,6 +1180,13 @@ def _doi_in_returned(dois: set, pubmed_results: list) -> set:
         for r in pubmed_results or []
     )
     return {d for d in dois if d in text}
+
+
+def _prompt_chunks(state):
+    """兼容缺少下标的旧状态。显式空列表表示没有提供任何本地片段。"""
+    chunks = state.get("chunks") or []
+    indices = state.get("prompt_chunk_indices")
+    return chunks if indices is None else [chunks[i] for i in indices]
 
 
 def _local_evidence_pool(chunks: list):
@@ -1389,7 +1380,7 @@ def verifier_node(state: State):
       每个子任务最多重试 1 次（复用 1.2 的 retry_count），整体重试上限 2 次。
     - 预算用完：有已核实的子任务 → partial（只留已核实部分，标出未答部分）；
       一个都没通过 → refused。error（LLM 没调通）与 refused（文献没依据）区分。
-    注意：核查只看 draft 引用 vs chunks/pubmed_results，不读 history_summary——
+    注意：核查只看 draft 引用与本轮提供的文献，不读 history_summary——
     摘要只是 prompt 里的上下文入口，不是用户原话，不参与引用校验。"""
     draft = state.get("draft", "")
     pubmed_results = state.get("pubmed_results") or []
@@ -1404,9 +1395,14 @@ def verifier_node(state: State):
                 "retry": False, "retry_target": "", "verify_failures": failures,
                 "error": state.get("error") or draft,
                 "error_code": state.get("error_code") or "dependency_error"}
+    # 只核对本轮提供的文件名和页码。子任务执行结果仍按完整候选检查。
+    visible = [] if pubmed_results else _prompt_chunks(state)
+    provided_pages, _ = _local_evidence_pool(visible)
+    cited = {(m.group(1), m.group(2)) for m in CITE_RE.finditer(draft)}
     if _is_content_refusal(draft):
-        # 回答员主动拒答（含拒答句后带解释/引用的写法，R06 类）：
-        # 正确收尾，不是失败；正文原样保留，解释对用户有用
+        # 保留有效的拒答解释。引用了未提供的本地页时用标准拒答，避免把错引写入历史。
+        if not pubmed_results and cited - provided_pages:
+            draft = REFUSAL
         return {"final": draft, "answer_status": "refused", "retry": False,
                 "retry_target": "", "verify_failures": [],
                 **_append_turn_to_history(state, draft)}
@@ -1430,7 +1426,7 @@ def verifier_node(state: State):
         # 假 PMID、假 DOI、混入本地式引用仍按编造处理。
         real_pmids = {str(r.get("pmid", "")) for r in pubmed_results}
         cited_pmids, cited_dois, abstract_pmids = _pubmed_refs(draft, pubmed_results)
-        if list(CITE_RE.finditer(draft)):
+        if cited:
             return _verification_failed(
                 state, "PubMed 回答里混入了本地式引用",
                 [{"subtask_id": "", "reason": "fabricated_citation"}])
@@ -1449,23 +1445,20 @@ def verifier_node(state: State):
                 state, "回答没有给出引用（PMID/DOI/摘要）",
                 [{"subtask_id": "", "reason": "missing_citation"}])
     else:
-        # 本地路径：每个 [来源：... p.X] 必须对应一个真实检索片段
-        cited = set((m.group(1), m.group(2)) for m in CITE_RE.finditer(draft))
-        local_cites, _ = _local_evidence_pool(chunks)
         if not cited:
             return _verification_failed(
                 state, "回答没有给出引用",
                 [{"subtask_id": "", "reason": "missing_citation"}])
-        if not cited.issubset(local_cites):
-            bad = sorted(cited - local_cites)
+        if not cited.issubset(provided_pages):
+            bad = sorted(cited - provided_pages)
             return _verification_failed(
-                state, f"引用不在检索结果中：{bad}",
+                state, f"引用不在本轮提供的文献片段中：{bad}",
                 [{"subtask_id": "", "reason": "fabricated_citation"}])
 
     # --- S3.4 数字/图号核查（开关开启时）：句中数字须在被引片段原文中 ---
     from .s3_quality import s3_quality_enabled, verify_draft
     if s3_quality_enabled() and not is_pubmed:
-        draft_failures = [f for f in verify_draft(draft, chunks)
+        draft_failures = [f for f in verify_draft(draft, visible)
                           if f["kind"] in ("number_not_in_evidence",
                                            "figure_mismatch")]
         if draft_failures:
@@ -1758,6 +1751,7 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
         "elapsed_seconds": (round(elapsed_ms / 1000, 3) if elapsed_ms is not None else None),
         "error_code": result.get("error_code") or "",
         "retrieval_status": result.get("retrieval_status") or "",
+        "prompt_chunk_indices": result.get("prompt_chunk_indices"),
         "subtasks": result.get("subtasks") or [],
         "offline": bool(result.get("offline", False)),
         "allowed_tools": result.get("allowed_tools"),
@@ -1783,7 +1777,7 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
         cited_keys = {(str(c.get("source")), str(c.get("page")))
                       for c in actual if c.get("source") != "PubMed"}
         cited_pmids = {str(c.get("pmid")) for c in actual if c.get("pmid")}
-        evidence = [e for e in evidence_pool_from_chunks(chunks)
+        evidence = [e for e in evidence_pool_from_chunks(_prompt_chunks(result))
                     if (str(e["source"]), str(e["page"])) in cited_keys]
         evidence += [e for e in evidence_pool_from_pubmed(pubmed_results)
                      if str(e["pmid"]) in cited_pmids]

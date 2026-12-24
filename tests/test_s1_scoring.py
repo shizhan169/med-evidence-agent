@@ -133,6 +133,27 @@ def test_jsonl_schema_and_legacy_markdown_compat(tmp_path):
     assert "2020-pomponio-harmonization-mri-datasets.pdf" in sources
 
 
+def test_local_page_diagnostics_never_change_scores():
+    q = question()
+    r = result(answer="A 为 10 人 [来源：a.pdf p.1]。",
+               actual_citations=[{"source": "a.pdf", "page": 1}])
+    r["candidate_chunks"] = r["candidate_citations"]
+    legacy = run_eval.evaluate_result(q, r)
+    r["trace"]["prompt_chunk_indices"] = [0]
+    rec = run_eval.evaluate_result(q, r)
+    assert rec["score"] == legacy["score"]
+    assert legacy["local_page_hits"] is None
+    assert rec["local_page_hits"] == [
+        {"id": "f-a", "retrieved": True, "in_prompt": True, "cited": True},
+        {"id": "f-b", "retrieved": True, "in_prompt": False, "cited": False},
+    ]
+    r["trace"]["prompt_chunk_indices"] = [0, 1]
+    both = run_eval.evaluate_result(q, r)
+    assert both["local_page_hits"][1]["in_prompt"] is True
+    assert both["local_page_hits"][1]["cited"] is False
+    assert both["score"] == legacy["score"]
+
+
 def test_eval_uses_trace_route_without_rerunning_router(monkeypatch):
     def boom(state):
         raise AssertionError("router must not rerun for scoring")
