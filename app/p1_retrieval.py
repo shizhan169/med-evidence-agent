@@ -613,12 +613,17 @@ def allocate_evidence(chunks, budget_chars=12000, expected_groups=None):
                 continue
             cands.append((a.get("rank") or 999, c, a))
         cands.sort(key=lambda x: (x[0], evidence_block_cost(x[1])))
+        # 每组最多送 3 条未确认候选：启发式直接判定失败不等于证据无用，
+        # 但不标已支持、未覆盖原因保留，P2 核查再定
+        sent_unconfirmed = 0
         for _rank, c, a in cands:
+            if sent_unconfirmed >= 3:
+                break
             before = len(selected)
             if try_select(c, a):
                 if len(selected) > before:
                     selected[-1]["support_status"] = "unconfirmed"
-                break
+                    sent_unconfirmed += 1
 
     for c in merged:
         if id(c) in selected_ids:

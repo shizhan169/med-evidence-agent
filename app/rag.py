@@ -1103,7 +1103,17 @@ def _field_retrieve(collection, query, parsed, docs, top_k, degradations):
     selected = allocation["selected"]
     cap = max(top_k, len(set(expected)))
     if len(selected) > cap:
-        selected = selected[:cap]
+        # 截断先保每组首条（双侧/多篇不丢），再按分配顺序填
+        kept, seen_groups, rest = [], set(), []
+        for c in selected:
+            groups = {(a.get("field"), a.get("group_id") or a.get("doc_id"))
+                      for a in c.get("attributions") or []}
+            if groups - seen_groups:
+                kept.append(c)
+                seen_groups |= groups
+            else:
+                rest.append(c)
+        selected = (kept + rest)[:cap]
     info = {
         "fields": [f["field"] for f in parsed.get("fields") or []],
         "documents": docs,
