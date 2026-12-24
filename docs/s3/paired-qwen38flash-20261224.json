@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-24",
+  "model": "qwen3.8-flash (Bailian Token Plan)",
+  "design": "paired BASE v3-s1-baseline@2aeb199 vs CAND v3-s3-offline@360af60, dev_v3 50 questions, store 5085",
+  "report": "workspace/med-evidence-agent-private/reports/paired-qwen38flash/20261224/report.md",
+  "calls_total": 264,
+  "calls_cap": 400,
+  "tokens": {
+    "BASE": 229189,
+    "CAND": 327744
+  },
+  "facts": {
+    "BASE": "34/79",
+    "CAND": "34/79",
+    "single": "25/55->27/55",
+    "cross": "4/16->2/16",
+    "chart": "5/8->5/8"
+  },
+  "citation_pair": {
+    "BASE": "29/65",
+    "CAND": "30/73"
+  },
+  "cross_fully": "0/8 both",
+  "refusal_status": "6/10->9/10",
+  "q22_sentinel": "verified both, facts 1/2, pair 1/2->1/1",
+  "fabrication_auto": "4/50->1/50",
+  "false_refusal": "1/40->3/40",
+  "route": "47/50->48/50",
+  "errors": "0 both",
+  "conclusion": "refusal-status fix verified; single-paper retrieval direction positive; cross-doc timeout solved but coverage not; input tokens +80%",
+  "scope": "dev paired comparison, not frozen score; not comparable to Qwen3.8-27B B1"
+}
