@@ -148,7 +148,7 @@ def expected_units(query, subtasks, sent, degradations=None):
                 "field": field, "doc_id": "",
                 "label": _FIELD_ZH.get(field, field),
                 "ambiguous": False,
-                "comparison": bool(parsed["comparison"]["is_comparison"]),
+                "comparison": False,
             })
         return units
     for ref in refs:
@@ -239,7 +239,7 @@ def _norm_claim(raw, idx, background=False, field="", doc_id="",
         "task_id": str(raw.get("task_id") or task_id or ""),
         "field": str(raw.get("field") or field or ""),
         "doc_id": str(raw.get("doc_id") or doc_id or ""),
-        "text": str(raw.get("text") or raw.get("conclusion") or "").strip(),
+        "text": str(raw.get("text") or raw.get("conclusion") or "").lstrip(),
         "object": str(raw.get("object") or raw.get("subject") or ""),
         "metric": str(raw.get("metric") or ""),
         "value": raw.get("value"),
@@ -252,6 +252,8 @@ def _norm_claim(raw, idx, background=False, field="", doc_id="",
         "figure_no": str(raw.get("figure_no") or ""),
         "panel": str(raw.get("panel") or ""),
         "sides": sides,
+        "terminal": raw.get("terminal", "。"),
+        "prefix": raw.get("prefix", ""),
         "background": bool(background or raw.get("background")),
     }
 
@@ -325,21 +327,47 @@ def extract_free_text_claims(draft, sent):
         if e.get("pmid"):
             by_key.setdefault(("PubMed", e["pmid"]), []).append(e)
     claims, refusal_segments, additional = [], [], []
-    sentences = [s for s in re.split(r"(?<=[。！？；\n])", draft or "")
-                 if s.strip()]
-    for i, sent_text in enumerate(sentences, start=1):
+    doi_re = re.compile(r"doi[:：]?\s*(10\.\d+/[^\s,;，。）\)\]]+)",
+                        re.IGNORECASE)
+    sentences = []
+    pos = 0
+    for m in re.finditer(r"[^。！？；\n]+[。！？；]?", draft or ""):
+        gap = (draft or "")[pos:m.start()]
+        sentences.append(("\n" if "\n" in gap and sentences else "",
+                          m.group(0)))
+        pos = m.end()
+    sentences = [(pre, t) for pre, t in sentences if t.strip()]
+    for i, (prefix, sent_text) in enumerate(sentences, start=1):
         cites = [(m.group(1), m.group(2)) for m in _CITE_RE.finditer(sent_text)]
         pmids = _PMID_RE.findall(sent_text)
+        dois = [d.lower() for d in doi_re.findall(sent_text)]
+        abstract_eids = []
+        norm_sent = _norm_text(sent_text)
+        for e in sent or []:
+            if e.get("source_type") != "pubmed":
+                continue
+            abstract = _norm_text(e["text"])
+            if len(abstract) >= 40 and any(
+                    abstract[i:i + 40] in norm_sent
+                    for i in range(0, len(abstract) - 39, 5)):
+                abstract_eids.append(e["evidence_id"])
+        terminal = sent_text[-1] if sent_text and \
+            sent_text[-1] in "。！？；" else ""
         body = _CITE_RE.sub("", sent_text)
         body = _PMID_RE.sub("", body)
-        body = re.sub(r"\[\s*\]", "", body).strip(" 。；")
+        body = re.sub(r"\[\s*\]", "", body)
+        body = body.replace("[", "").replace("]", "")
+        body = body.lstrip().rstrip("。！？；")
         if _REFUSAL_LACK_RE.search(body) and (
-                "无法回答" in body or not cites and not pmids):
+                "无法回答" in body or "未提供" in body or "未包含" in body
+                or "仅说明" in body or "仅提到" in body
+                or not cites and not pmids and not dois
+                and not abstract_eids):
             refusal_segments.append(body)
             continue
         if not body:
             continue
-        if cites or pmids:
+        if cites or pmids or dois or abstract_eids:
             eids, doc = [], ""
             for src, page in cites:
                 doc = doc or src
@@ -355,9 +383,21 @@ def extract_free_text_claims(draft, sent):
                     eids.extend(e["evidence_id"] for e in matched)
                 else:
                     eids.append(f"ILLEGAL:PMID{pmid}")
+            for doi in dois:
+                doc = doc or "PubMed"
+                matched = [e for e in sent or []
+                           if doi in _norm_text(e["text"])]
+                if matched:
+                    eids.extend(e["evidence_id"] for e in matched)
+                else:
+                    eids.append(f"ILLEGAL:DOI{doi}")
+            if abstract_eids:
+                doc = doc or "PubMed"
+                eids.extend(abstract_eids)
+            eids = list(dict.fromkeys(eids))
             claims.append(_norm_claim(
-                {"text": body + "。", "doc_id": doc, "evidence_ids": eids},
-                i))
+                {"text": body, "doc_id": doc, "evidence_ids": eids,
+                 "terminal": terminal, "prefix": prefix}, i))
         elif _CONNECTIVE_RE.search(body) and not re.search(r"\d", body):
             continue
         elif len(body) >= 6:
@@ -545,7 +585,7 @@ def _supports(claim, ev_list):
         hits = [(s, e_) for n, s, e_, _r in ev_norm_numbers
                 if _value_matches(v, n, claim_scope)]
         if not hits:
-            reasons.append("unsupported_number")
+            reasons.append("number_not_in_evidence")
         else:
             matched_hits.extend(hits)
             matched_windows.extend(
@@ -845,6 +885,16 @@ def _claim_covers_unit(claim, unit, sent_by_id):
                 or claim.get("field") == unit["field"]
                 or claim.get("field") == "other")
     if not field_ok:
+        unit_field_by_unit = {"岁": "age", "人": "sample_size",
+                              "名": "sample_size", "例": "sample_size"}
+        if unit_field_by_unit.get((claim.get("unit") or "").strip()) \
+                == unit.get("field"):
+            field_ok = True
+        # 带数值/关系的结论本身就是结果（如图表峰值结论覆盖 result）
+        if unit.get("field") == "result" and (
+                claim.get("value") is not None or claim.get("relation")):
+            field_ok = True
+    if not field_ok:
         # 证据归属字段对上也算覆盖（模型 field 标签写错时不丢结论）
         field_ok = any(
             a.get("field") == unit.get("field")
@@ -965,7 +1015,7 @@ def render_answer(verified, background, missing, status,
         for cit in claim.get("verified_citations") or []:
             if cit not in citations:
                 citations.append(cit)
-        body = (claim.get("text") or "").strip().rstrip("。；;")
+        body = (claim.get("text") or "").lstrip().rstrip("。；;")
         markers = "".join(_citation_marker(c) for c in citations)
         mapping.append({"claim_id": claim.get("claim_id"),
                         "evidence_ids": claim.get(
@@ -977,7 +1027,8 @@ def render_answer(verified, background, missing, status,
             if key not in seen:
                 seen.add(key)
                 actual.append(cit)
-        return f"{body}{markers}。"
+        return (f"{claim.get('prefix') or ''}{body}{markers}"
+                f"{claim.get('terminal', '。')}")
 
     for claim in verified or []:
         lines.append(render_claim(claim))
@@ -1071,6 +1122,18 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
     core_covered = len(units) - len(missing)
     status = decide_status(core_total=len(units), core_covered=core_covered,
                            missing_user_input=missing_user_input)
+    dropped_core = [d for d in core["dropped"]
+                    if (d.get("field"), d.get("doc_id"), d.get("text"))
+                    not in {(c.get("field"), c.get("doc_id"),
+                             c.get("text")) for c in verified}]
+    if status == "verified" and dropped_core:
+        # 有结论未通过核查被删：不得 verified，保留可核实部分标缺项
+        status = "partial"
+        missing = missing + [{"unit_id": "dropped", "task_id": "",
+                              "field": "", "doc_id": "",
+                              "label": "未通过核查的结论",
+                              "reason": "unverified_dropped",
+                              "status": "missing", "claim_ids": []}]
     if status == "verified" and additional:
         # 正文无未核实附加断言才 verified；附加断言已移除并标缺项
         status = "partial"
@@ -1100,8 +1163,11 @@ def process_draft(draft, *, query, subtasks, sent, tool_status="",
     for d in core["dropped"]:
         verify_failures.append({
             "subtask_id": d.get("task_id") or "",
-            "reason": (d.get("reasons") or ["unverified"])[0],
-            "claim_id": d.get("claim_id")})
+            "reason": (d.get("reasons") or ["unverified"])[0]})
+    if not verified and not core["dropped"] and additional \
+            and status in ("refused", "partial"):
+        verify_failures.append({"subtask_id": "",
+                                "reason": "missing_citation"})
     return {
         "status": status, "final": text, "actual_citations": actual,
         "claims": verified, "background_claims": bg["verified"],

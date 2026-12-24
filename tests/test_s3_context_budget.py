@@ -197,4 +197,6 @@ def test_verifier_r06_status_refused():
              "history": [], "history_summary": "", "retries": 0}
     out = agent.verifier_node(state)
     assert out["answer_status"] == "refused"
-    assert out["final"] == R06_DRAFT  # 解释保留
+    # P2 契约：纯拒答不附引用（执行书 P2 引用渲染），解释句不进正文
+    assert out["final"] == agent.REFUSAL
+    assert "[来源" not in out["final"]

@@ -92,6 +92,10 @@ def _initial_state(query, history, history_summary, retrieval_query,
         "forbidden_tools": list(forbidden_tools or []),
         "error_code": "", "retrieval_status": "", "degradations": [],
         "evidence_pool": [], "gap_ledger": {"entries": {}},
+        # P2：实际送模证据清单 / 核查结果 / 补检保留结论 / 纠错反馈
+        "p2_sent_evidence": [], "p2_result": {},
+        "p2_preserved_claims": [], "p2_feedback": "",
+        "p2_refill_rounds": 0, "p2_correction_rounds": 0,
     }
 
 
@@ -155,6 +159,14 @@ class State(TypedDict):
     evidence_pool: List[dict]
     # P1/P2 共用缺项补检账本 {entries: {doc|field|task: {...}}}
     gap_ledger: dict
+    # P2 逐项核查：送模证据（E 编号）、核查/渲染结果、补检保留的
+    # 已支持结论（沿用原证据 ID）、纠错反馈与有界轮数
+    p2_sent_evidence: List[dict]
+    p2_result: dict
+    p2_preserved_claims: List[dict]
+    p2_feedback: str
+    p2_refill_rounds: int
+    p2_correction_rounds: int
 
 
 # PubMed 引用的格式：PubMed PMID:38395541（冒号后面可带空格，中文冒号也认）
@@ -1136,6 +1148,9 @@ def answerer_node(state: State):
     prompt_hist = memory.prompt_history(state.get("history") or [], state.get("history_summary") or [])
     pubmed_results = state.get("pubmed_results") or []
     degradations = list(state.get("degradations") or [])
+    from .p2_verify import p2_enabled as _p2_enabled
+    p2_structured = _p2_enabled("structured")
+    sent_box = {}
     if pubmed_results:
         # PubMed 路径：只用 PubMed 返回的文章回答，本地片段不用——两种引用
         # 体系（PubMed PMID / 本地论文 p.页码）不混在一道答案里，核查也只认 PMID
@@ -1144,10 +1159,15 @@ def answerer_node(state: State):
         def make_prompt(_budget_chars):
             descriptors = [
                 evidence_trace.pubmed_descriptor(
-                    r, pubmed_block(r), intended=True, rank=i + 1)
+                    r, pubmed_block(
+                        r, label=f"E{i + 1}" if p2_structured else None),
+                    intended=True, rank=i + 1)
                 for i, r in enumerate(pubmed_results)]
-            return (build_pubmed_prompt(state["query"], pubmed_results,
-                                        history=prompt_hist), descriptors)
+            sent_box["pubmed"] = list(pubmed_results)
+            sent_box["chunks"] = []
+            return (build_pubmed_prompt(
+                        state["query"], pubmed_results, history=prompt_hist,
+                        evidence_labels=p2_structured), descriptors)
     elif state["chunks"]:
         reminder = RETRY_REMINDER
 
@@ -1163,18 +1183,24 @@ def answerer_node(state: State):
             allocation_box["allocation"] = allocation
             allocation_box["candidate_count"] = len(state["chunks"])
             p = build_prompt(state["query"], chunks_for_prompt,
-                             history=prompt_hist)
+                             history=prompt_hist,
+                             evidence_labels=p2_structured)
             token_trimmed = set()
             while (len(chunks_for_prompt) > 1
                    and harness.estimate_tokens(p) > harness.MAX_PROMPT_TOKENS):
                 token_trimmed.add(_chunk_identity(chunks_for_prompt[-1]))
                 chunks_for_prompt = chunks_for_prompt[:-1]
                 p = build_prompt(state["query"], chunks_for_prompt,
-                                 history=prompt_hist)
+                                 history=prompt_hist,
+                                 evidence_labels=p2_structured)
             # P0 候选清单：全部候选（合并后）+ 是否送入 + 未送入原因。
             # 送入块用分配后的实际文本（可能缩为最小完整句组），与
             # prompt 逐字一致，发送边界才能定位。
+            sent_box["chunks"] = list(chunks_for_prompt)
+            sent_box["pubmed"] = []
             sent_by_id = {_chunk_identity(c): c for c in chunks_for_prompt}
+            sent_index = {_chunk_identity(c): i + 1
+                          for i, c in enumerate(chunks_for_prompt)}
             dropped_reasons = {}
             candidates = list(state["chunks"])
             if allocation:
@@ -1199,12 +1225,15 @@ def answerer_node(state: State):
                             str(c.get("chunk_id") or c.get("id") or ""),
                             "context_budget_trimmed")
                 block_item = sent_item if intended else c
+                label = (f"E{sent_index[_chunk_identity(c)]}"
+                         if intended and p2_structured else None)
                 descriptors.append(evidence_trace.chunk_descriptor(
-                    block_item, chunk_block(block_item), intended=intended,
+                    block_item, chunk_block(block_item, label=label),
+                    intended=intended,
                     rank=ranks[id(c)], not_sent_reason=reason))
             return p, descriptors
     else:
-        return {"draft": REFUSAL}
+        return {"draft": REFUSAL, "p2_sent_evidence": []}
     subtasks = state.get("subtasks") or []
     sub_suffix = ""
     if subtasks:
@@ -1227,6 +1256,22 @@ def answerer_node(state: State):
         sub_suffix += reminder
     budget = context_budget_chars()
     prompt, descriptors = make_prompt(budget)
+    if p2_structured:
+        from .p2_verify import (build_sent_evidence, expected_units,
+                                structured_instruction)
+        sent_evidence = build_sent_evidence(
+            sent_box.get("chunks") or [], sent_box.get("pubmed") or [],
+            figure=state.get("figure") or None)
+        units = expected_units(state["query"], subtasks, sent_evidence,
+                               degradations)
+        sub_suffix = structured_instruction(
+            units, sent_evidence,
+            feedback=state.get("p2_feedback") or "",
+            preserved=state.get("p2_preserved_claims") or [])
+        if state.get("retries", 0) > 0:
+            sub_suffix += reminder
+    else:
+        sent_evidence = []
     prompt = prompt + sub_suffix
     if harness.estimate_tokens(prompt) > harness.MAX_PROMPT_TOKENS:
         harness.log_event(harness.get_request_id(), "answerer",
@@ -1283,14 +1328,23 @@ def answerer_node(state: State):
                         route=route_name):
                     draft = _call_llm(retry_prompt)
                 prompt = retry_prompt
+                if p2_structured:
+                    # 缩减重试的送模清单以重试请求为准（E 编号随之更新）
+                    from .p2_verify import build_sent_evidence as _bse
+                    sent_evidence = _bse(
+                        sent_box.get("chunks") or [],
+                        sent_box.get("pubmed") or [],
+                        figure=state.get("figure") or None)
             except Exception as e2:
                 print(f"[answerer] 缩减重试仍失败：{e2}")
                 draft = ""
     if not draft:
         # 无 key 或调用失败：不编造答案，明确告诉用户只生成了 prompt
         return {"draft": f"[待接 LLM] 已生成 Prompt（{len(prompt)} 字符），请在 .env 填入 QWEN_API_KEY 或 DEEPSEEK_API_KEY 后重试。",
-                "degradations": degradations}
-    return {"draft": draft, "degradations": degradations}
+                "degradations": degradations,
+                "p2_sent_evidence": sent_evidence}
+    return {"draft": draft, "degradations": degradations,
+            "p2_sent_evidence": sent_evidence}
 
 
 def _append_turn_to_history(state: State, final: str) -> dict:
@@ -1543,7 +1597,7 @@ def _is_content_refusal(draft: str) -> bool:
     return all(_REFUSAL_LACK_RE.search(s) for s in segments)
 
 
-def verifier_node(state: State):
+def _verifier_legacy(state: State):
     """核查员（1.5）：引用存在性 + 子任务证据逐项核查 + 失败归因。
     顺序：终态（拒答/LLM 异常/无证据）→ 引用核查 → 子任务核查 → 定论。
     - 引用编造/缺失是生成问题：回 answerer 重答（提醒只引用本次提供的依据）。
@@ -1674,6 +1728,309 @@ def verifier_node(state: State):
     return {"final": REFUSAL, "answer_status": "refused", "retry": False,
             "retry_target": "", "verify_failures": sub_failures,
             **_append_turn_to_history(state, REFUSAL)}
+
+
+def _p2_gap_refill(state, missing_units):
+    """P2 缺证据补检：共用 P1 缺项账本，先 try_reserve，同一缺项
+    全程只补一次（不叠加轮数）。返回 (chunks, tool_calls, degradations,
+    gap_ledger, found_new, searched)。歧义/无文献线索不盲目补检。"""
+    from .p1_retrieval import GapLedger
+    ledger = GapLedger.from_dict(state.get("gap_ledger"))
+    chunks = list(state.get("chunks") or [])
+    tool_calls = list(state.get("tool_calls") or [])
+    degradations = list(state.get("degradations") or [])
+    targets = []
+    for u in missing_units:
+        if not u.get("field") or u.get("ambiguous"):
+            continue
+        doc = u.get("doc_id") or ""
+        if not doc and u.get("ref"):
+            try:
+                from .rag import resolve_query_documents
+                for cand in resolve_query_documents(state["query"]):
+                    if cand.get("status") == "resolved" and \
+                            u["ref"]["author"] in cand.get("source", "") \
+                            .lower().replace("-", "").replace("_", "") \
+                            and (not u["ref"].get("year")
+                                 or u["ref"]["year"]
+                                 in cand.get("source", "")):
+                        doc = cand["source"]
+                        break
+            except Exception:
+                doc = ""
+        if doc:
+            targets.append({**u, "doc_id": doc})
+    if not targets:
+        return chunks, tool_calls, degradations, ledger.to_dict(), False, False
+    found_new, searched = False, False
+    existing = {_chunk_identity(c) for c in chunks}
+    for unit in targets:
+        doc, field = unit["doc_id"], unit["field"]
+        if not ledger.try_reserve(doc, field, unit.get("task_id") or "",
+                                  phase="P2"):
+            continue
+        searched = True
+        try:
+            from .rag import retrieve_in_document
+            ctx = harness.get_run_context()
+            if ctx is not None:
+                ctx.reserve_call("tool:local_search")
+            with harness.node("retriever"):
+                found = retrieve_in_document(doc, field, state["query"])
+        except Exception as e:
+            ledger.record_outcome(doc, field, unit.get("task_id") or "",
+                                  status="refill_error")
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "p2_refill_uncovered", f"{doc}|{field}:refill_error")
+            tool_calls.append({
+                "tool": "local_search",
+                "params": {"query": state["query"],
+                           "gap_refill": {"doc": doc, "field": field,
+                                          "phase": "P2"}},
+                "result": None, "success": False, "error": str(e)[:200],
+                "error_code": "refill_error", "blocked": False})
+            continue
+        tool_calls.append({
+            "tool": "local_search",
+            "params": {"query": state["query"],
+                       "gap_refill": {"doc": doc, "field": field,
+                                      "phase": "P2"}},
+            "result": {"count": len(found)}, "success": True,
+            "error": None, "blocked": False})
+        tagged = []
+        for rank, c in enumerate(found, start=1):
+            item = dict(c)
+            if not item.get("attributions"):
+                item["attributions"] = [{
+                    "task_id": unit.get("task_id") or "", "field": field,
+                    "doc_id": doc, "rank": rank, "hit_type": "main",
+                    "route": "p2_gap_refill", "objects": []}]
+            tagged.append(item)
+            if _chunk_identity(item) not in existing:
+                found_new = True
+                existing.add(_chunk_identity(item))
+        chunks = _merge_chunks(chunks, tagged)
+        ledger.record_outcome(
+            doc, field, unit.get("task_id") or "",
+            status="refilled" if tagged else "no_direct_evidence")
+        if not tagged:
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "p2_refill_uncovered",
+                f"{doc}|{field}:refill_no_direct_evidence")
+    return (chunks, tool_calls, degradations, ledger.to_dict(),
+            found_new, searched)
+
+
+def _p2_summary(result):
+    """对外 trace 摘要：状态分开记录、逐字段结果、纠错与渲染核对。"""
+    return {
+        "status_detail": result.get("status_detail") or {},
+        "field_results": [
+            {"label": f.get("label"), "field": f.get("field"),
+             "doc_id": f.get("doc_id"), "task_id": f.get("task_id"),
+             "status": f.get("status"), "reason": f.get("reason") or ""}
+            for f in result.get("field_results") or []],
+        "decisions": result.get("decisions") or [],
+        "corrections": result.get("corrections") or [],
+        "render_check": result.get("render_check") or {},
+        "citation_mapping": result.get("citation_mapping") or [],
+        "actual_citations": result.get("actual_citations") or [],
+        "unverified_additional": result.get(
+            "unverified_additional") or [],
+    }
+
+
+def _verifier_p2(state: State):
+    """P2 核查：结构化结论逐条核查 -> 局部纠错/补检 -> 渲染终态。
+
+    与旧路径共用终态语义（error/refused 区分、子任务证据门、重试
+    上限）；正文只由核查通过结论生成，未核查草稿不原样放行。"""
+    from .p1_retrieval import parse_question
+    from .p2_verify import build_sent_evidence, p2_enabled, process_draft
+    draft = state.get("draft", "")
+    pubmed_results = state.get("pubmed_results") or []
+    chunks = state.get("chunks") or []
+    subtasks = state.get("subtasks") or []
+    if state.get("error_code") or draft.startswith("[系统故障]"):
+        failures = [{"subtask_id": "",
+                     "reason": state.get("error_code")
+                     or "dependency_error"}]
+        return {"final": "系统暂时不可用，请稍后重试。",
+                "answer_status": "error", "retry": False,
+                "retry_target": "", "verify_failures": failures,
+                "error": state.get("error") or draft,
+                "error_code": state.get("error_code")
+                or "dependency_error",
+                "p2_result": {"status_detail": {
+                    "tool_status": "", "evidence_status": "empty",
+                    "subtask_complete": None, "final_status": "error",
+                    "reason": failures[0]["reason"]},
+                    "render_check": {"ok": True}}}
+    if draft.startswith("[待接 LLM]"):
+        failures = [{"subtask_id": "", "reason": "llm_error"}]
+        return {"final": draft, "answer_status": "error", "retry": False,
+                "retry_target": "", "verify_failures": failures,
+                "error": "LLM 调用失败", "error_code": "llm_error",
+                "p2_result": {"status_detail": {
+                    "tool_status": "", "evidence_status": "empty",
+                    "subtask_complete": None, "final_status": "error",
+                    "reason": "llm_error"},
+                    "render_check": {"ok": True}}}
+    if not chunks and not pubmed_results:
+        return {"final": REFUSAL, "answer_status": "refused",
+                "retry": False, "retry_target": "", "verify_failures": [],
+                "p2_result": {"status_detail": {
+                    "tool_status": "success_empty",
+                    "evidence_status": "empty", "subtask_complete": None,
+                    "final_status": "refused", "reason": "no_evidence"},
+                    "render_check": {"ok": True},
+                    "actual_citations": []},
+                **_append_turn_to_history(state, REFUSAL)}
+    sent = state.get("p2_sent_evidence") or build_sent_evidence(
+        chunks, pubmed_results, figure=state.get("figure") or None)
+    tool_calls = state.get("tool_calls") or []
+    if tool_calls and all(tc.get("success") for tc in tool_calls):
+        tool_status = "success" if (chunks or pubmed_results) \
+            else "success_empty"
+    elif tool_calls:
+        tool_status = "partial_failure"
+    else:
+        tool_status = ""
+    parsed_q = parse_question(state.get("query", ""))
+    result = process_draft(
+        draft, query=state.get("query", ""), subtasks=subtasks, sent=sent,
+        tool_status=tool_status,
+        missing_user_input=bool(parsed_q["missing_user_input"]),
+        degradations=state.get("degradations") or [],
+        preserved_claims=state.get("p2_preserved_claims") or [])
+    if evidence_trace.enabled():
+        evidence_trace.record_claims([
+            {"claim_id": c.get("claim_id"), "task_id": c.get("task_id"),
+             "doc_id": c.get("doc_id"),
+             "evidence_ids": c.get("verified_evidence_ids"),
+             "support_quote": c.get("support_quote") or c.get("quote"),
+             "decision": "verified"}
+            for c in result["claims"]])
+    retries = state.get("retries", 0)
+    # 生成问题先纠错重答（旧顺序：引用核查在子任务核查之前）
+    dropped_reasons = {r for d in result["dropped_claims"]
+                       for r in d.get("reasons") or []}
+    if result["dropped_claims"] and dropped_reasons & {
+            "fabricated_citation", "missing_citation"} \
+            and state.get("p2_correction_rounds", 0) < MAX_RETRIES \
+            and retries < MAX_RETRIES:
+        feedback = (
+            "上一轮输出未通过逐条核查（"
+            + "、".join(sorted(dropped_reasons))
+            + "）。请按结构化 JSON 重新回答全部所问字段，只选实际提供的"
+              "证据编号，数值与单位必须能在所选证据原文中找到。")
+        return {"final": "", "retry": True, "retry_target": "answerer",
+                "retries": retries + 1,
+                "p2_correction_rounds":
+                    state.get("p2_correction_rounds", 0) + 1,
+                "p2_preserved_claims": result["claims"],
+                "p2_feedback": feedback,
+                "verify_failures": result["verify_failures"],
+                "p2_result": _p2_summary(result)}
+    # 子任务证据门（旧语义）：一个都没通过 -> 只重跑失败子任务或拒答
+    if subtasks:
+        local_cites, chunk_sources = _local_evidence_pool(chunks)
+        real_pmids = {str(r.get("pmid", "")) for r in pubmed_results}
+        verified_ids, sub_failures = _check_subtasks(
+            subtasks, local_cites, chunk_sources, real_pmids)
+        if sub_failures:
+            by_id = {st.get("task_id"): st for st in subtasks}
+            retryable = [f["subtask_id"] for f in sub_failures
+                         if (by_id.get(f["subtask_id"]) or {}).get(
+                             "retry_count", 0) < MAX_SUBTASK_RETRIES]
+            if retryable and retries < MAX_RETRIES:
+                new_subtasks, reset = _retry_failed_subtasks(
+                    state, set(retryable))
+                print(f"[verifier-p2] 子任务证据不足，只重跑失败的：{reset}")
+                return {"final": "", "retry": True,
+                        "retry_target": "executor",
+                        "retries": retries + 1, "subtasks": new_subtasks,
+                        "verify_failures": sub_failures,
+                        "p2_result": _p2_summary(result)}
+            if not verified_ids:
+                return {"final": REFUSAL, "answer_status": "refused",
+                        "retry": False, "retry_target": "",
+                        "verify_failures": sub_failures,
+                        "p2_result": _p2_summary(result),
+                        **_append_turn_to_history(state, REFUSAL)}
+    missing = result["missing_units"]
+    degradations = list(state.get("degradations") or [])
+    gap_ledger = state.get("gap_ledger") or {"entries": {}}
+    # 缺证据补检（耗 P1 剩余机会，账本共用只补一次）；找到新证据才
+    # 重新组装重答，已支持结论保留沿用原证据 ID
+    if missing and result["status"] in ("partial", "refused") \
+            and p2_enabled("refill") \
+            and state.get("p2_refill_rounds", 0) < 1 \
+            and retries < MAX_RETRIES:
+        (new_chunks, new_tool_calls, degradations, gap_ledger,
+         found_new, searched) = _p2_gap_refill(state, missing)
+        if found_new:
+            feedback = "以下字段上一轮缺证据，补检后请只补答这些字段：" + \
+                "；".join(u.get("label") or u.get("field") or ""
+                          for u in missing)
+            return {"final": "", "retry": True, "retry_target": "answerer",
+                    "retries": retries + 1, "chunks": new_chunks,
+                    "tool_calls": new_tool_calls,
+                    "degradations": degradations, "gap_ledger": gap_ledger,
+                    "p2_refill_rounds":
+                        state.get("p2_refill_rounds", 0) + 1,
+                    "p2_preserved_claims": result["claims"],
+                    "p2_feedback": feedback,
+                    "verify_failures": result["verify_failures"],
+                    "p2_result": _p2_summary(result)}
+        if searched:
+            state = {**state, "chunks": new_chunks,
+                     "tool_calls": new_tool_calls}
+    # 局部纠错重答一次：格式非法或结论因引用/支持被删且尚有核心缺项
+    dropped_reasons = {r for d in result["dropped_claims"]
+                       for r in d.get("reasons") or []}
+    needs_correction = (
+        (not result["format_ok"] and not result["claims"]
+         and not result.get("refusal_flag")
+         and draft.strip() and draft.strip() != REFUSAL)
+        or (result["dropped_claims"] and missing and dropped_reasons & {
+            "fabricated_citation", "missing_citation",
+            "unsupported_number", "wrong_attribution", "unit_mismatch"}))
+    if needs_correction and result["status"] in ("partial", "refused") \
+            and state.get("p2_correction_rounds", 0) < MAX_RETRIES \
+            and retries < MAX_RETRIES:
+        feedback = (
+            "上一轮输出未通过逐条核查（"
+            + "、".join(sorted(dropped_reasons) or ["format_invalid"])
+            + "）。请按结构化 JSON 重新回答全部所问字段，只选实际提供的"
+              "证据编号，数值与单位必须能在所选证据原文中找到。")
+        return {"final": "", "retry": True, "retry_target": "answerer",
+                "retries": retries + 1,
+                "p2_correction_rounds":
+                    state.get("p2_correction_rounds", 0) + 1,
+                "p2_preserved_claims": result["claims"],
+                "p2_feedback": feedback,
+                "degradations": degradations, "gap_ledger": gap_ledger,
+                "verify_failures": result["verify_failures"],
+                "p2_result": _p2_summary(result)}
+    final = result["final"]
+    return {"final": final, "answer_status": result["status"],
+            "retry": False, "retry_target": "",
+            "verify_failures": result["verify_failures"],
+            "degradations": degradations, "gap_ledger": gap_ledger,
+            "p2_result": _p2_summary(result),
+            **_append_turn_to_history(state, final)}
+
+
+def verifier_node(state: State):
+    """核查员入口：P2 开走逐项核查，MEDEV_P2=off 复现 P1 原流程。"""
+    from .p2_verify import p2_enabled
+    if p2_enabled():
+        return _verifier_p2(state)
+    return _verifier_legacy(state)
+
 
 
 def _route_after_verifier(state: State) -> str:
@@ -1938,6 +2295,17 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
         "error": result.get("error") or "",
         "error_code": result.get("error_code") or "",
     }
+    if result.get("p2_result"):
+        trace["p2"] = result["p2_result"]
+        if answer_status in ("verified", "partial") and \
+                result["p2_result"].get("actual_citations") is not None:
+            # 正文与 actual_citations 同源于核查映射（已反向解析核对）
+            actual = result["p2_result"]["actual_citations"]
+            response_actual = actual
+        else:
+            response_actual = actual
+    else:
+        response_actual = actual
     from .s3_quality import (evidence_pool_from_chunks,
                              evidence_pool_from_pubmed, s3_quality_enabled)
     if evidence_trace.enabled():
@@ -1948,6 +2316,8 @@ def _to_response(result: dict, request_id: str = None, elapsed_ms=None) -> dict:
                 "schema_version": evidence_trace.SCHEMA_VERSION,
                 "requests": records,
             }
+    response["citations"] = response_actual
+    response["actual_citations"] = response_actual
     if s3_quality_enabled():
         # 对外只展示实际采用且通过核查的依据（S3.3）
         cited_keys = {(str(c.get("source")), str(c.get("page")))

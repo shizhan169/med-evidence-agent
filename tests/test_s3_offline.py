@@ -217,7 +217,11 @@ def test_verifier_s3_switch_catches_wrong_number(monkeypatch):
     assert out["verify_failures"][0]["reason"] == "number_not_in_evidence"
     monkeypatch.setenv("MEDEV_S3_QUALITY", "false")
     out2 = agent.verifier_node(state)
-    assert out2["answer_status"] == "verified"  # 回退开关恢复 S2 行为
+    # P2 逐条核查已接管数字核查：S3 开关关仍拦截；回退须关 MEDEV_P2
+    assert out2["answer_status"] == "refused"
+    monkeypatch.setenv("MEDEV_P2", "off")
+    out3 = agent.verifier_node(state)
+    assert out3["answer_status"] == "verified"  # P2+S3 全关恢复旧行为
 
 
 # ---- S3.5 规划与工具 ------------------------------------------------------

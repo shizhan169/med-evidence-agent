@@ -377,7 +377,8 @@ def test_crossdoc_fabricated_citation_in_table_blocked(monkeypatch):
 
 
 def test_crossdoc_fabricated_citation_exhausted_refuses(monkeypatch):
-    # 回答员一直编造，预算用完：拒答，不输出编造的表格
+    # P2 契约：重试耗尽保留可核实部分并标缺项（执行书 P2 局部纠错），
+    # 编造行删除、不输出编造引用；不再整题拒答
     def fake_llm(prompt):
         if "任务规划器" in prompt:
             return PLANNER_DIM_JSON
@@ -388,6 +389,6 @@ def test_crossdoc_fabricated_citation_exhausted_refuses(monkeypatch):
     monkeypatch.setattr("app.agent._call_llm", fake_llm)
     monkeypatch.setattr("app.agent.call_tool", _dim_tool())
     result = agent.run(QUESTION, use_pubmed=False)
-    assert result["answer_status"] == "refused"
-    assert result["answer"] == agent.REFUSAL
+    assert result["answer_status"] == "partial"
     assert "p.99" not in result["answer"]
+    assert "部分回答" in result["answer"]
