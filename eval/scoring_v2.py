@@ -463,14 +463,28 @@ def _qualitative_content(fact, claims):
                       or len(hits) / max(len(bigrams), 1) >= 0.4)
         latin_ok = all(w in masked.lower() for w in latin)
         if fact_terms:
+            # 双极性事实（如“与甲相关、与乙不相关”）须两极性齐全，
+            # 单断言只出现一极性是未答全，不是反向
+            dual = any(ant and any(t == ant for t, _ in fact_terms)
+                       for _, ant in fact_terms)
+            present_terms = [term for term, _ in fact_terms
+                             if term in masked]
             flipped = any(ant and ant in masked and term not in masked
                           for term, ant in fact_terms)
-            present = any(term in masked for term, _ in fact_terms)
-            if flipped and subject_ok:
-                return "fail", ["qualitative_reversed"], [], idx
-            if present and subject_ok and latin_ok:
+            if dual:
+                if len(present_terms) == len(fact_terms) and subject_ok \
+                        and latin_ok:
+                    return "pass", [], [], idx
+                if present_terms:
+                    best = ("needs_review", ["qualitative_incomplete"],
+                            sorted(bigrams - hits)[:6], idx)
+                continue
+            present = bool(present_terms)
+            if flipped and subject_ok and not present:
+                best = ("fail", ["qualitative_reversed"], [], idx)
+            elif present and subject_ok and latin_ok:
                 return "pass", [], [], idx
-            if present and not subject_ok:
+            elif present and not subject_ok and best[0] != "fail":
                 best = ("needs_review", ["entity_unconfirmed"],
                         sorted(bigrams - hits)[:6], idx)
         elif subject_ok and latin_ok and hits:

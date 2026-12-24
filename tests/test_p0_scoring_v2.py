@@ -379,3 +379,16 @@ def test_annual_average_rate_marker():
     qq = q([fact("f1", "全脑体积年均下降 0.4%", units="%/年", tol="±0.05")])
     _, f = verdict(qq, "全脑体积每年下降 0.4% [来源：2099-virt-alpha.pdf p.3]。")
     assert f["verdict"] == "pass", f
+
+
+def test_qualitative_dual_polarity_two_claims():
+    qq = q([fact("f1", "偏离程度与多动相关、与注意力不集中不相关",
+                 units="qualitative")])
+    out, f = verdict(qq, "偏离程度与多动症状相关 "
+                         "[来源：2099-virt-alpha.pdf p.3]；"
+                         "偏离程度与注意力不集中症状不相关 "
+                         "[来源：2099-virt-alpha.pdf p.3]。")
+    assert f["verdict"] == "pass", f
+    _, half = verdict(qq, "偏离程度与多动症状相关 "
+                          "[来源：2099-virt-alpha.pdf p.3]。")
+    assert half["verdict"] != "pass"
