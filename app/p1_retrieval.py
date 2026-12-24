@@ -59,27 +59,27 @@ FIELDS = {
         ["sex", "male", "female", "gender"],
         ["male", "female", "sex", "gender", "男性", "女性"]),
     "cohort": (
-        r"队列|数据集|人群|研究对象|cohort|dataset|population",
-        ["cohort", "dataset", "population", "participants"],
+        r"队列|数据集|人群|研究对象|\bcohorts?\b|\bdatasets?\b|\bpopulation\b",
+        ["cohort", "datasets", "dataset", "population", "participants"],
         ["cohort", "dataset", "population", "队列", "数据集"]),
     "followup": (
-        r"随访|纵向|时长|持续多久|follow-?up|longitudinal|duration",
+        r"随访|纵向设计|纵向随访|时长|持续多久|follow-?up|longitudinal design|duration",
         ["follow-up", "longitudinal", "years", "duration", "visits"],
         ["follow-up", "follow up", "longitudinal", "visit", "随访", "纵向"]),
     "outcome": (
-        r"结局|结果变量|预测变量|协变量|暴露|变量|outcome|predictor|covariate|exposure",
+        r"结局|结果变量|预测变量|协变量|暴露|变量|\boutcomes?\b|\bpredictors?\b|\bcovariates?\b|\bexposure\b",
         ["outcome", "predictors", "covariates", "variables"],
         ["outcome", "predictor", "covariate", "variable", "结局", "变量"]),
     "method": (
-        r"模型|算法|方法|建模|统计|model|algorithm|method|regression",
-        ["model", "algorithm", "regression", "method"],
+        r"模型|算法|方法|建模|统计|\bmodels?\b|\balgorithms?\b|\bmethods?\b|\bregression\b",
+        ["model", "algorithms", "algorithm", "regression", "method"],
         ["model", "algorithm", "regression", "method", "模型", "方法"]),
     "result": (
-        r"结果|发现|准确率|性能|峰值|变化率|result|finding|accuracy|performance|peak",
+        r"结果(?!变量)|发现|准确率|性能|峰值|变化率|\bresults?\b|\bfindings?\b|\baccuracy\b|\bperformance\b|\bpeak\b",
         ["results", "findings", "accuracy", "performance"],
         ["result", "finding", "accuracy", "performance", "结果", "发现"]),
     "limitation": (
-        r"局限|偏倚|限制|limitation|bias",
+        r"局限|偏倚|限制|\blimitations?\b|\bbias\b",
         ["limitations", "bias", "generalisability"],
         ["limitation", "bias", "局限", "偏倚"]),
     "figure": (
@@ -173,8 +173,7 @@ def searchable_text(text):
     repaired = re.sub(r"\s+", " ", repaired)
     # 粘连/断词的拼接形：相邻词两两拼接成附加 token（如 norma tive）
     words = re.findall(r"[A-Za-z]{2,}", repaired.lower())
-    glued = " ".join(a + b for a, b in zip(words, words[1:])
-                     if len(a) <= 6 or len(b) <= 4)
+    glued = " ".join(a + b for a, b in zip(words, words[1:]))
     return (original + "\n" + repaired + "\n" + glued).lower()
 
 
@@ -422,7 +421,14 @@ def _direct_status(chunk, attribution):
     text_low = searchable_text(chunk.get("text") or "")
     objects = attribution.get("objects") or []
     if objects and not any(_term_in(o, text_low) for o in objects):
-        return False, "object_mismatch"
+        # 只有明确写了其他队列/数据集才算对象错配；目标文献内没复述
+        # 队列名的样本句仍可直接支持（文献已过滤）
+        named_cohorts = re.findall(
+            r"([a-z][a-z0-9-]*)\s+(?:cohort|dataset)\b", text_low)
+        named_cohorts += re.findall(r"([\u4e00-\u9fff]{2,8})队列",
+                                    chunk.get("text") or "")
+        if named_cohorts:
+            return False, "object_mismatch"
     terms = field_terms(field)
     if terms and not any(_term_in(t, text_low) for t in terms):
         return False, "field_mismatch"
@@ -441,7 +447,8 @@ def allocate_evidence(chunks, budget_chars=12000, expected_groups=None):
     for c in merged:
         for a in c["attributions"]:
             gkey = (a.get("task_id") or "", a.get("field") or "",
-                    a.get("doc_id") or c.get("source") or "")
+                    a.get("group_id") or a.get("doc_id")
+                    or c.get("source") or "")
             groups.setdefault(gkey, []).append((c, a))
     for gkey in expected_groups or []:
         groups.setdefault(tuple(gkey), [])
@@ -550,7 +557,8 @@ def allocate_evidence(chunks, budget_chars=12000, expected_groups=None):
                 ok, _ = _direct_status(item, a)
                 if ok:
                     covered.add((a.get("task_id") or "", a.get("field") or "",
-                                 a.get("doc_id") or item.get("source") or ""))
+                                 a.get("group_id") or a.get("doc_id")
+                                 or item.get("source") or ""))
 
     # 邻接仅补断句/限定：已选主段结尾不完整时，找同篇下一段补齐
     by_id = {str(c.get("chunk_id") or c.get("id") or ""): c for c in merged}
@@ -577,6 +585,27 @@ def allocate_evidence(chunks, budget_chars=12000, expected_groups=None):
             # 邻接补的是断句后半：优先取首个完整句组
             if not try_select(c, att):
                 dropped[str(c.get("chunk_id") or "")] = "budget_exhausted"
+
+    # 无直接证据的组：可送最佳候选供模型/P2 判断，但不标已支持，
+    # 未覆盖原因保留。作者/单位/参考文献版面与对象错配不送。
+    for gkey in group_keys:
+        if gkey in covered:
+            continue
+        cands = []
+        for c, a in groups[gkey]:
+            if a.get("hit_type") != "main" or id(c) in selected_ids:
+                continue
+            ok, reason = _direct_status(c, a)
+            if reason in ("only_non_direct_section", "object_mismatch"):
+                continue
+            cands.append((a.get("rank") or 999, c, a))
+        cands.sort(key=lambda x: (x[0], evidence_block_cost(x[1])))
+        for _rank, c, a in cands:
+            before = len(selected)
+            if try_select(c, a):
+                if len(selected) > before:
+                    selected[-1]["support_status"] = "unconfirmed"
+                break
 
     for c in merged:
         if id(c) in selected_ids:
@@ -615,3 +644,261 @@ def allocate_evidence(chunks, budget_chars=12000, expected_groups=None):
             "uncovered_groups": uncovered,
         },
     }
+
+
+# ---- 解析所问 ---------------------------------------------------------------
+
+_FIELD_ZH = {
+    "sample_size": "样本量", "age": "年龄", "sex": "性别", "cohort": "队列/数据集",
+    "followup": "随访", "outcome": "结局/变量", "method": "模型/方法",
+    "result": "结果", "limitation": "局限", "figure": "图表",
+    "authors": "作者", "affiliation": "单位", "references": "参考文献",
+}
+_SPECIFIC_FIELDS = {"sample_size", "age", "sex", "cohort", "followup",
+                    "outcome", "result", "limitation"}
+_REF_STOP = {"figure", "fig", "table", "model", "method", "results", "result",
+             "age", "mean", "total", "compare", "comparison"}
+_TOPIC_SYNONYMS = {
+    "脑": "brain", "队列": "cohort", "精神": "psychiatry", "纵向": "longitudinal",
+    "常模": "normative", "图谱": "charts", "生长": "growth", "衰老": "aging",
+    "框架": "framework", "体积": "volume", "皮层": "cortical", "厚度": "thickness",
+    "基线": "baseline", "研究": "study", "映射": "mapping", "成熟": "maturation",
+}
+
+
+def _norm_key(text):
+    t = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def parse_question(query):
+    """解析论文指代/所问字段/对象/时间/单位/比较。只读问题本身。"""
+    q = query or ""
+    refs = []
+    for m in re.finditer(
+            r"([A-ZÀ-ÿ][a-zà-ÿ'’-]+(?:[ -][A-ZÀ-ÿ][a-zà-ÿ'’-]+){0,2})"
+            r"\s*[(（]?\s*((?:19|20)\d{2})(?!\d)[)）]?", q):
+        author_raw = m.group(1).strip()
+        author = _norm_key(author_raw)
+        if author in _REF_STOP or len(author) < 2:
+            continue
+        ref = {"author": author, "author_raw": author_raw,
+               "year": m.group(2), "raw": m.group(0)}
+        if ref not in refs:
+            refs.append(ref)
+    found = []
+    for field, (pattern, _en, _terms) in FIELDS.items():
+        m = re.search(pattern, q, re.I)
+        if m:
+            found.append((m.start(), field))
+    fields = [f for _pos, f in sorted(found)]
+    # 意图保护：问了具体字段时，泛化的“模型/方法”不算所问字段，
+    # 除非明确问“什么模型/哪种方法/建模方法”
+    if "method" in fields and _SPECIFIC_FIELDS & set(fields):
+        if not re.search(r"什么模型|哪种方法|建模方法|统计模型|算法|"
+                         r"which model|what method|algorithm", q, re.I):
+            fields.remove("method")
+    objects = []
+    for m in re.finditer(r"[“\"《]([^”\"》]{2,30})[”\"》]", q):
+        objects.append(m.group(1))
+    for m in re.finditer(r"\b([A-Z]{2,}[A-Za-z0-9-]*)\b", q):
+        if m.group(1).lower() not in _REF_STOP:
+            objects.append(m.group(1))
+    for m in re.finditer(r"([\u4e00-\u9fffA-Za-z]{2,12})队列", q):
+        objects.append(m.group(1))
+    objects = list(dict.fromkeys(
+        o for o in objects if _norm_key(o) not in {r["author"] for r in refs}))
+    timepoints = [m.group(0) for m in re.finditer(
+        r"基线|随访|baseline|follow-?up|第[一二三四五六七八九十\d]+年|"
+        r"\d+\s*年(?:随访|时|后)?|at age \d+", q, re.I)]
+    units = [m.group(0) for m in re.finditer(
+        r"岁|人|名|例|%|％|mm3|mm³|cm3|年均|每年|per year", q)]
+    is_comparison = bool(re.search(
+        r"比较|对比|差异|区别|分别|versus|\bvs\.?\b|compare|difference", q, re.I)) \
+        and (len(refs) >= 2 or bool(re.search(r"比较|对比|compare", q, re.I)))
+    return {
+        "query": q,
+        "paper_refs": refs,
+        "fields": [{"field": f, "label": _FIELD_ZH.get(f, f)} for f in fields],
+        "objects": objects,
+        "timepoints": list(dict.fromkeys(timepoints)),
+        "units": list(dict.fromkeys(units)),
+        "comparison": {"is_comparison": is_comparison,
+                       "dependencies": []},
+        "figure_refs": [m.group(0) for m in re.finditer(
+            r"(?:图|表|Figure|Fig\.|Table)\s*\d+", q, re.I)],
+        # 用户没给个体输入却问个体结论：补检不能盲目走（P1 第 6 条）
+        "missing_user_input": bool(re.search(r"我的|本人|我自己", q))
+        and not re.search(r"\d", q),
+    }
+
+
+def _source_parts(source):
+    base = (source or "").lower()
+    if base.endswith(".pdf"):
+        base = base[:-4]
+    parts = [p for p in re.split(r"[-_]", base) if p]
+    year = parts[0] if parts and re.fullmatch(r"\d{4}", parts[0]) else None
+    return year, parts
+
+
+def resolve_documents(parsed, sources):
+    """作者+年份先过滤；同年多篇用标题/主题/队列词消歧；消不了标记
+    ambiguous 保留备选（同一 ref_id），不拼凑、不触发多论文比较。"""
+    q = parsed.get("query") or ""
+    q_norm = _norm_key(q)
+    topic_tokens = {_TOPIC_SYNONYMS[zh] for zh in _TOPIC_SYNONYMS if zh in q}
+    topic_tokens |= {t.lower() for t in re.findall(r"[A-Za-z]{3,}", q)}
+    out = []
+    for idx, ref in enumerate(parsed.get("paper_refs") or []):
+        ref_id = f"ref{idx + 1}:{ref['author']}{ref.get('year') or ''}"
+        candidates = []
+        for src in sources or []:
+            year, parts = _source_parts(src)
+            if ref.get("year") and year != ref["year"]:
+                continue
+            keys = {_norm_key(p) for p in parts}
+            keys |= {_norm_key(parts[i] + parts[i + 1])
+                     for i in range(len(parts) - 1)}
+            if ref["author"] not in keys:
+                continue
+            title_tokens = {p.lower() for p in parts
+                            if not re.fullmatch(r"\d{4}", p)
+                            and _norm_key(p) != ref["author"]}
+            score = len(title_tokens & topic_tokens)
+            # 中文主题词已映射英文；文件名 token 出现在问题里也计分
+            score += sum(1 for t in title_tokens if len(t) >= 4 and t in q_norm)
+            candidates.append({"source": src, "ref_id": ref_id,
+                               "author": ref["author"], "year": year,
+                               "score": score})
+        if not candidates:
+            continue
+        if len(candidates) == 1:
+            candidates[0]["status"] = "resolved"
+            out.extend(candidates)
+            continue
+        candidates.sort(key=lambda d: (-d["score"], d["source"]))
+        top, second = candidates[0], candidates[1]
+        # 分差至少 2 才消歧：单个泛化主题词（如“常模”）不足以排除备选
+        if top["score"] - second["score"] >= 2:
+            top["status"] = "resolved"
+            out.append(top)
+            for d in candidates[1:]:
+                d["status"] = "excluded_by_topic"
+                out.append(d)
+        else:
+            for d in candidates:
+                d["status"] = "ambiguous"
+            out.extend(candidates)
+    return out
+
+
+def build_field_queries(parsed):
+    """每字段一条查询：中文原意保留 + 英文补充（面向英文正文）。
+    英文查询不带作者/年份（文献内检索），保留对象与时间限定。"""
+    q = parsed.get("query") or ""
+    objects = parsed.get("objects") or []
+    fields = [f["field"] for f in parsed.get("fields") or []]
+    if not fields:
+        return [{"field": "", "original_query": q,
+                 "english_query": " ".join(objects),
+                 "tokens": [o.lower() for o in objects]}]
+    out = []
+    for field in fields:
+        en_terms = field_query_terms(field)
+        english = " ".join(en_terms + objects)
+        out.append({
+            "field": field,
+            "original_query": q,
+            "english_query": english,
+            "tokens": sorted({t.lower() for t in en_terms + objects
+                              if len(t) >= 2}),
+        })
+    return out
+
+
+# ---- 规划覆盖 ---------------------------------------------------------------
+
+_LIMITER_RE = re.compile(
+    r"(仅限|只看|只限|限定于|仅纳入|只纳入)([^，。；、的]{2,12})")
+
+
+def plan_coverage(query, subtasks):
+    """规划是否覆盖所问（论文/字段）、是否加了未给出的限定。"""
+    parsed = parse_question(query)
+    joined = " ".join(t.get("query") or "" for t in subtasks or [])
+    joined_norm = _norm_key(joined)
+    missing = []
+    for ref in parsed["paper_refs"]:
+        if ref["author"] not in joined_norm or \
+                (ref.get("year") and ref["year"] not in joined):
+            missing.append(f"paper:{ref['author_raw']} {ref.get('year') or ''}".strip())
+    _zh_synonyms = {
+        "sample_size": ["样本", "人数", "受试者"], "age": ["年龄", "岁"],
+        "sex": ["性别", "男女"], "cohort": ["队列", "数据集", "人群", "样本"],
+        "followup": ["随访", "纵向"], "outcome": ["结局", "变量", "协变量", "暴露"],
+        "method": ["模型", "方法", "算法", "建模"],
+        "result": ["结果", "发现", "性能"], "limitation": ["局限", "偏倚", "限制"],
+        "figure": ["图", "表"], "authors": ["作者"], "affiliation": ["单位", "机构"],
+        "references": ["参考文献"]}
+    for f in parsed["fields"]:
+        field = f["field"]
+        terms = _zh_synonyms.get(field, []) + field_query_terms(field)
+        if not any(t.lower() in joined.lower() for t in terms):
+            missing.append(f"field:{field}")
+    extra_limits = []
+    for t in subtasks or []:
+        for m in _LIMITER_RE.finditer(t.get("query") or ""):
+            if m.group(0) not in (query or ""):
+                extra_limits.append(m.group(0))
+    return {"missing": missing, "extra_limits": extra_limits,
+            "parsed": parsed}
+
+
+def repair_plan(query, subtasks, max_subtasks=5):
+    """修规划：去掉未给出的限定、补齐缺失的论文×字段子问、比较子问
+    列明依赖并排在依赖之后。返回 (subtasks, notes)。"""
+    tasks = [dict(t) for t in subtasks or []]
+    notes = []
+    for t in tasks:
+        cleaned = _LIMITER_RE.sub("", t.get("query") or "")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，,")
+        if cleaned != (t.get("query") or ""):
+            notes.append(f"removed_extra_limit:{t.get('task_id')}")
+            t["query"] = cleaned
+    cov = plan_coverage(query, tasks)
+    parsed = cov["parsed"]
+    field_labels = "、".join(f["label"] for f in parsed["fields"]) or "所问内容"
+    next_id = len(tasks) + 1
+    for item in cov["missing"]:
+        if len(tasks) >= max_subtasks:
+            notes.append(f"plan_cap_reached:{item}")
+            continue
+        if item.startswith("paper:"):
+            paper = item[len("paper:"):]
+            q = f"{paper} 的{field_labels}"
+        else:
+            field = item[len("field:"):]
+            papers = "、".join(
+                f"{r['author_raw']} {r.get('year') or ''}".strip()
+                for r in parsed["paper_refs"])
+            q = (f"{papers} 的{_FIELD_ZH.get(field, field)}" if papers
+                 else f"{query}（{_FIELD_ZH.get(field, field)}）")
+        tasks.append({"task_id": f"S{next_id}", "query": q,
+                      "status": "pending", "evidence_ids": [], "result": "",
+                      "retry_count": 0, "depends_on": [], "tool": "",
+                      "params": {}})
+        notes.append(f"added_subtask:{q}")
+        next_id += 1
+    # 比较子问依赖全部取证子问，并排到最后
+    compare = [t for t in tasks if re.search(
+        r"比较|对比|差异|compare", t.get("query") or "", re.I)
+        and len(parsed["paper_refs"]) >= 2]
+    if compare:
+        evidence_ids = [t["task_id"] for t in tasks if t not in compare]
+        for t in compare:
+            if set(t.get("depends_on") or []) != set(evidence_ids):
+                t["depends_on"] = list(evidence_ids)
+                notes.append(f"comparison_dependencies:{t.get('task_id')}")
+        tasks = [t for t in tasks if t not in compare] + compare
+    return tasks, notes

@@ -62,8 +62,14 @@ def test_executor_selects_llm_chosen_tool(monkeypatch):
     assert st["status"] == "completed"
     assert st["evidence_ids"] == ["2022-bethlehem-brain-charts.pdf p.3"]
     assert st["result"] == "检索到 1 个片段"
-    # chunks 带 subtask_id 标（answerer 上下文预算按子任务保锚点用）
-    assert result["chunks"] == [{**c, "subtask_id": "S1"} for c in CHUNKS]
+    # chunks 带 subtask_id 标（answerer 上下文预算按子任务保锚点用）；
+    # P1 合并后另带 attributions/locations/hit_type 归属记录
+    assert len(result["chunks"]) == len(CHUNKS)
+    for got, want in zip(result["chunks"], CHUNKS):
+        assert got["text"] == want["text"] and got["source"] == want["source"]
+        assert got["subtask_id"] == "S1"
+        assert got["attributions"][0]["task_id"] == "S1"
+        assert got["hit_type"] == "main"
     assert len(result["tool_calls"]) == 1
     tc = result["tool_calls"][0]
     assert tc["tool"] == "local_search"

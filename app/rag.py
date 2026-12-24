@@ -1018,6 +1018,102 @@ def _assemble_p1(candidates: list, query: str = "") -> list:
     return _drop_ids(allocation["selected"])
 
 
+def _field_retrieve(collection, query, parsed, docs, top_k, degradations):
+    """P1 字段检索：文献×字段独立取证（跨篇先独立再比较），共用
+    文献解析/检索词/证据组装。作者年份已过滤，同年歧义备选同组
+    分配不拼凑；断词粘连靠可回指检索文本补扫目标文献（不重建主索引）；
+    作者列表/单位/参考文献在分配层降为非直接（用户问这些字段除外）。"""
+    from .p1_retrieval import (allocate_evidence, build_field_queries,
+                                field_terms, searchable_text)
+    active = [d for d in docs if d["status"] in ("resolved", "ambiguous")]
+    field_queries = build_field_queries(parsed)
+    candidates = []
+    expected = []
+    calls = 0
+    for doc in active:
+        src = doc["source"]
+        for fq in field_queries:
+            field = fq["field"]
+            group_id = (f"ambiguous:{doc['ref_id']}"
+                        if doc["status"] == "ambiguous" else src)
+            expected.append(("", field, group_id))
+            vector_q = fq["english_query"] or query
+            tokens = fq["tokens"] or _query_tokens(query)
+            v = _vector_chunks(collection, vector_q,
+                               limit=RRF_POOL_PER_SIDE, where={"source": src})
+            k = _keyword_chunks(collection, tokens,
+                                limit=RRF_POOL_PER_SIDE, source=src)
+            calls += 2
+            fused = _rrf_fuse([v, k], top_k=5)
+            seen_ids = {c.get("id") for c in fused}
+            # 断词/粘连补扫：只扫目标文献的缓存片段，原文保留可回指
+            try:
+                _, all_chunks = _get_bm25_index(collection)
+            except Exception:
+                all_chunks = []
+            terms = field_terms(field)
+            extra = []
+            for c in all_chunks:
+                if c.get("source") != src or c.get("id") in seen_ids:
+                    continue
+                low = searchable_text(c.get("text") or "")
+                if terms and any(t in low for t in terms):
+                    extra.append(c)
+            extra.sort(key=lambda c: (c.get("page", 9999),
+                                      c.get("chunk_start", 0),
+                                      str(c.get("id") or "")))
+            for rank, c in enumerate(fused, start=1):
+                item = dict(c)
+                item["attributions"] = [{
+                    "task_id": "", "field": field, "doc_id": src,
+                    "group_id": group_id, "rank": rank, "hit_type": "main",
+                    "route": "field_retrieval",
+                    "objects": parsed.get("objects") or [],
+                    "ambiguous": doc["status"] == "ambiguous"}]
+                candidates.append(item)
+            for j, c in enumerate(extra[:3]):
+                candidates.append({
+                    "id": c.get("id"), "text": _strip_context(c.get("text") or ""),
+                    "source": src, "page": c.get("page"),
+                    "chunk_start": c.get("chunk_start", 0),
+                    "type": c.get("type", "text"),
+                    "attributions": [{
+                        "task_id": "", "field": field, "doc_id": src,
+                        "group_id": group_id, "rank": 90 + j,
+                        "hit_type": "main", "route": "repaired_scan",
+                        "objects": parsed.get("objects") or [],
+                        "ambiguous": doc["status"] == "ambiguous"}]})
+    # 邻接：主命中下一段，归属继承字段（合并时主命中不降级）
+    main_candidates = list(candidates)
+    for adj in _adjacent_chunks(collection, main_candidates, head=10):
+        parent = next((c for c in main_candidates
+                       if c.get("id") == adj.get("adjacent_to")), None)
+        item = dict(adj)
+        patts = (parent or {}).get("attributions") or [{}]
+        item["attributions"] = [{
+            "task_id": a.get("task_id", ""), "field": a.get("field", ""),
+            "doc_id": adj.get("source") or "", "group_id": a.get("group_id"),
+            "rank": (a.get("rank") or 1) + 50, "hit_type": "adjacent",
+            "route": "adjacent", "adjacent_to": adj.get("adjacent_to"),
+            "objects": a.get("objects") or []} for a in patts]
+        candidates.append(item)
+    allocation = allocate_evidence(
+        candidates, budget_chars=MAX_CONTEXT_CHARS,
+        expected_groups=sorted(set(expected)))
+    selected = allocation["selected"]
+    cap = max(top_k, len(set(expected)))
+    if len(selected) > cap:
+        selected = selected[:cap]
+    info = {
+        "fields": [f["field"] for f in parsed.get("fields") or []],
+        "documents": docs,
+        "uncovered": allocation["uncovered"],
+        "retrieval_calls": calls,
+        "candidate_count": allocation["report"]["candidate_count"],
+    }
+    return _drop_ids(selected), info
+
+
 def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     """混合检索并返回明确状态。
 
@@ -1048,15 +1144,56 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
         raise EmptyStoreError("向量库为空（store count=0），不能把空库当零命中拒答")
 
     degradations = []
+    sources = []
     try:
-        named = _named_papers(query, _distinct_sources(collection))
+        sources = _distinct_sources(collection)
+        named = _named_papers(query, sources)
     except RetrievalError as e:
         named = []
         degradations.append({"kind": "source_list_unavailable", "error": str(e),
                              "error_code": e.error_code})
+    # P1 字段检索：解析所问+作者年份过滤/同年消歧后按文献×字段取证。
+    # 无明确文献或字段时走原路径（意图补充见下）；开关关时完全原行为。
+    from .p1_retrieval import parse_question, p1_enabled, resolve_documents
+    if p1_enabled("field_retrieval") and sources:
+        parsed = parse_question(query)
+        docs = resolve_documents(parsed, sources)
+        active = [d for d in docs if d["status"] in ("resolved", "ambiguous")]
+        from .s3_quality import s3_retrieval_mode as _mode_fn
+        if active and parsed["fields"] and \
+                (_mode_fn() or S3_DEFAULT_RETRIEVAL_MODE) in ("adjacent", "rrf10"):
+            chunks, info = _field_retrieve(
+                collection, query, parsed, docs, top_k, degradations)
+            if any(d["status"] == "ambiguous" for d in active):
+                degradations.append({
+                    "kind": "ambiguous_document",
+                    "error": "同年多篇无法消歧，保留备选不拼凑",
+                    "documents": [d["source"] for d in active
+                                  if d["status"] == "ambiguous"]})
+            return {"status": "degraded" if degradations else
+                    ("ok" if chunks else "zero_hit"),
+                    "chunks": chunks, "store_count": store_count,
+                    "degradations": degradations, "p1": info}
+        if active:
+            # 有明确文献但没解析出字段：仍按作者年份过滤后的文献取证，
+            # 不让同名其他年份混入
+            named = [d["source"] for d in active]
     content_query = _comparison_content_query(query, named) if len(named) >= 2 else ""
     vector_query = content_query or translate_query_to_english(query, llm_call=llm_call)
     tokens = _query_tokens(content_query or query)
+    if p1_enabled("field_retrieval") and not content_query:
+        # 意图保护：中文原意保留，具体字段补英文检索词（泛化方法词不补）
+        _parsed = parse_question(query)
+        _specific = [f["field"] for f in _parsed["fields"]
+                     if f["field"] in ("sample_size", "age", "sex", "cohort",
+                                       "followup", "outcome", "result",
+                                       "limitation")]
+        if _specific and _has_chinese(query):
+            from .p1_retrieval import build_field_queries
+            _extra = sorted({t for fq in build_field_queries(_parsed)
+                             if fq["field"] in _specific
+                             for t in fq["tokens"]})
+            tokens = sorted(set(tokens) | set(_extra))
     # S3 检索模式（MEDEV_S3_RETRIEVAL）：prod=S2 行为（有重排模型则重排 keep5）；
     # rrf10=关重排保留10；rerank10=融合15重排保留10；pool30=每路30融合30取10；
     # quota=pool30+按篇配额2；adjacent=rrf10+邻接片段。默认见 s3_quality 与报告。

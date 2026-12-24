@@ -383,26 +383,32 @@ def test_retrieve_per_paper_each_paper_contributes(monkeypatch):
 
 
 def test_retrieve_single_paper_uses_global_path(monkeypatch):
-    # 只点名一篇时走原有全局逻辑，不按篇取（_vector/_keyword 不带 where/source）。
+    # P1：只点名一篇也按作者年份过滤后在该文献内按字段取证，
+    # 同名其他年份/其他论文不混入（整改前走全局逻辑）。
     seen = {}
 
     def fake_vector(collection, query, limit, where=None):
         seen["where"] = where
-        return [_c("a", "alpha")]
+        src = (where or {}).get("source", "")
+        return [{"id": "a", "text": "alpha participants included",
+                 "source": src, "page": 1}]
 
     def fake_keyword(collection, tokens, limit=5, exclude_ids=None, source=None):
         seen["source"] = source
-        return [_c("b", "beta")]
+        return [{"id": "b", "text": "beta participants included",
+                 "source": source, "page": 2}]
 
     monkeypatch.setattr(rag, "get_collection", lambda: object())
     monkeypatch.setattr(rag, "_distinct_sources", lambda c: _SOURCES)
     monkeypatch.setattr(rag, "_vector_chunks", fake_vector)
     monkeypatch.setattr(rag, "_keyword_chunks", fake_keyword)
     monkeypatch.setattr(rag, "_get_reranker", lambda: None)
+    monkeypatch.setattr(rag, "_adjacent_chunks", lambda c, chunks, head=10: [])
     out = rag.retrieve("Bethlehem 2022 的脑图谱研究共汇集了多少 MRI 扫描？", top_k=10)
-    assert seen["where"] is None
-    assert seen["source"] is None
-    assert [x["text"] for x in out] == ["alpha", "beta"]
+    assert seen["where"] == {"source": "2022-bethlehem-brain-charts.pdf"}
+    assert seen["source"] == "2022-bethlehem-brain-charts.pdf"
+    assert {x["text"] for x in out} == {"alpha participants included",
+                                        "beta participants included"}
 
 
 @pytest.mark.parametrize(("question", "expected_terms"), [
@@ -414,21 +420,34 @@ def test_retrieve_single_paper_uses_global_path(monkeypatch):
     ("分别报告了哪些局限性、偏倚或外部效度限制？", {"limitations", "generalisability"}),
 ])
 def test_named_comparison_ranks_by_dimension(monkeypatch, question, expected_terms):
+    # P1：多篇点名按文献×字段独立取证；字段查询带维度英文词、
+    # 不带作者年份（文献内检索），Rutherford 2022 两篇备选都保留。
     query = "Bethlehem 2022、Di Biase 2023、Ge 2024、Seidel 2026 和 Rutherford 2022 " + question
     monkeypatch.setattr(rag, "get_collection", lambda: object())
     monkeypatch.setattr(rag, "_distinct_sources", lambda c: _SOURCES)
     monkeypatch.setattr(rag, "_get_reranker", lambda: None)
+    monkeypatch.setattr(rag, "_adjacent_chunks", lambda c, chunks, head=10: [])
+    seen = {"sources": set(), "tokens": set(), "vector_queries": []}
 
-    def check_inputs(collection, vector_query, tokens, named, top_k):
-        assert named == _SOURCES[:6]
-        assert top_k == 10
-        assert expected_terms <= set(tokens)
-        assert tokens == rag._query_tokens(vector_query)
-        assert set(tokens).isdisjoint(rag._query_tokens(query))
+    def fake_vector(collection, vector_query, limit, where=None):
+        seen["sources"].add((where or {}).get("source"))
+        seen["vector_queries"].append(vector_query)
+        src = (where or {}).get("source", "")
+        return [{"id": f"v-{src}", "text": "participants cohort outcome model "
+                 "results limitations predictors covariates datasets age",
+                 "source": src, "page": 1}]
+
+    def fake_keyword(collection, tokens, limit=5, exclude_ids=None, source=None):
+        seen["tokens"] |= set(tokens)
         return []
 
-    monkeypatch.setattr(rag, "_retrieve_per_paper", check_inputs)
+    monkeypatch.setattr(rag, "_vector_chunks", fake_vector)
+    monkeypatch.setattr(rag, "_keyword_chunks", fake_keyword)
     rag.retrieve(query, llm_call=lambda _: pytest.fail("通用维度无需调用翻译模型"))
+    assert seen["sources"] == set(_SOURCES[:6])
+    assert expected_terms <= seen["tokens"]
+    assert not any(author in " ".join(seen["vector_queries"]).lower()
+                   for author in ("bethlehem", "dibiase", "seidel", "rutherford"))
 
 
 @pytest.mark.parametrize(("question", "qualifier"), [

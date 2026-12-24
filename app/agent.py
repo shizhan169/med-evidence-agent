@@ -578,6 +578,15 @@ def planner_node(state: State):
             {"task_id": "S1", "query": query, "status": "pending",
              "evidence_ids": [], "result": "", "retry_count": 0,
              "depends_on": [], "tool": "", "params": {}}]
+    # P1 规划覆盖：覆盖所问论文/字段、不加未给出的限定、比较依赖列明。
+    # 直检与规划共用同一套文献解析/字段检索/证据组装（local_search 内）。
+    from .p1_retrieval import p1_enabled, repair_plan
+    if p1_enabled("field_retrieval"):
+        subtasks, repair_notes = repair_plan(query, subtasks)
+        if repair_notes:
+            degradations = _degrade(
+                {**state, "degradations": degradations},
+                "p1_plan_repair", "; ".join(repair_notes))
     print(f"[planner] {query} → {len(subtasks)} 个子任务")
     return {"plan": {"goal": goal, "total": len(subtasks)}, "subtasks": subtasks,
             "degradations": degradations}
