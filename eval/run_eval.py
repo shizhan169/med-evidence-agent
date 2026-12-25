@@ -441,7 +441,7 @@ def _store_preflight(expected_chunk_count=None) -> dict:
     return get_store_status(expected_chunk_count)
 
 
-def _replay_jsonl(text, questions):
+def align_records(rows, questions):
     """按本轮主 ID 对齐，不借用历史别名填补缺失记录。"""
     if not questions:
         raise ValueError("重放逐题 JSONL 需要 --questions 指定完整题库")
@@ -449,10 +449,7 @@ def _replay_jsonl(text, questions):
     if len(bank) != len(questions) or not all(bank):
         raise ValueError("题库 ID 缺失或重复")
     records = {}
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
+    for row in rows:
         qid = str(row.get("id") or "")
         if qid not in bank or qid in records:
             raise ValueError(f"逐题记录 ID 未知或重复 {qid!r}")
@@ -462,6 +459,11 @@ def _replay_jsonl(text, questions):
         if row.get("error"):
             result["error"] = row["error"]
         records[qid] = result
+    return records
+
+
+def _replay_jsonl(text, questions):
+    records = align_records((json.loads(s) for s in text.splitlines() if s.strip()), questions)
     replayed = [evaluate_result(q, records.get(q["id"], {"error": "missing_record"}))
                 for q in questions]
     scores = [r["score"] for r in replayed]
@@ -637,12 +639,26 @@ if __name__ == "__main__":
                         help="离线重算 JSON 或逐题 JSONL（须配 --questions），不跑 agent")
     parser.add_argument("--output-json", default=None)
     parser.add_argument("--output-md", default=None)
+    parser.add_argument("--capture-replay", action="store_true",
+                        help="真实串行评测时附带查询和草稿，仍会调用回答模型")
     args = parser.parse_args()
+    if args.capture_replay and (args.recalculate or not args.questions):
+        parser.error("采集需要 --questions 明确指定题库，不能与 --recalculate 合用")
     if args.recalculate:
         out = recalculate_file(args.recalculate, args.questions, args.output_json)
         print(json.dumps(out["metrics"], ensure_ascii=False, indent=2))
     else:
+        run_fn = None
+        if args.capture_replay:
+            from eval.replay import record_run
+            run_fn = record_run
+            folder = ROOT / "eval" / ".replay"
+            folder.mkdir(exist_ok=True)
+            name = folder / f"run-{time.time_ns()}"
+            args.output_json = args.output_json or name.with_suffix(".json")
+            args.output_md = args.output_md or name.with_suffix(".md")
         main(frozen=args.frozen, questions_file=args.questions,
+             run_fn=run_fn,
              allow_network=args.allow_network, allow_pubmed=args.allow_pubmed,
              allow_vlm=args.allow_vlm,
              expected_chunk_count=args.expected_chunk_count,
