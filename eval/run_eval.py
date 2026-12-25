@@ -3,6 +3,7 @@
 用法（仓库根目录）：
     python eval/run_eval.py [--questions dev.jsonl]
     python eval/run_eval.py --recalculate eval/results.json [--questions dev.jsonl]
+    python -m eval.run_eval --recalculate records.jsonl --questions questions.jsonl --output-json audit.json
     python eval/run_eval.py --allow-network   # 显式授权 PubMed+VLM 出网
 
 默认离线安全：use_pubmed=False、禁止 chart_read(VLM)/pubmed_search
@@ -31,6 +32,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.agent import run  # noqa: E402
 from eval import scoring  # noqa: E402
+from eval.evidence_audit import evidence_summary, local_quote_hits, prompt_indices  # noqa: E402
 from eval.scoring import (  # noqa: E402
     LEGACY_SECONDARY_SOURCES,
     is_refusal,
@@ -142,11 +144,9 @@ def citation_status(citations: list, expected_sources: list):
 def _local_page_hits(facts, result, score):
     """按事实比较候选页、生成本次草稿的页、正文引用页。只诊断页码，不计分。"""
     chunks = result.get("candidate_chunks")
-    indices = (result.get("trace") or {}).get("prompt_chunk_indices")
-    if not isinstance(chunks, list) or not isinstance(indices, list):
+    indices = prompt_indices(result)
+    if indices is None:
         return None  # 旧记录、PubMed 或生成失败，无法确定本地上下文
-    if any(type(i) is not int or not 0 <= i < len(chunks) for i in indices):
-        return None
     candidates = [scoring._citation_key(c) for c in chunks]
     prompt = [candidates[i] for i in indices]
     return [
@@ -218,6 +218,7 @@ def evaluate_result(q: dict, result: dict, route: dict = None,
         "candidate_citations": result.get("candidate_citations") or [],
         "candidate_chunks": result.get("candidate_chunks") or [],
         "local_page_hits": _local_page_hits(q["required_facts"], result, score),
+        "local_quote_hits": local_quote_hits(q, result, score),
         # citations 兼容字段 = 实际引用
         "citations": actual,
         "route": actual_route,
@@ -440,11 +441,43 @@ def _store_preflight(expected_chunk_count=None) -> dict:
     return get_store_status(expected_chunk_count)
 
 
+def _replay_jsonl(text, questions):
+    """按本轮主 ID 对齐，不借用历史别名填补缺失记录。"""
+    if not questions:
+        raise ValueError("重放逐题 JSONL 需要 --questions 指定完整题库")
+    bank = {q["id"]: q for q in questions}
+    if len(bank) != len(questions) or not all(bank):
+        raise ValueError("题库 ID 缺失或重复")
+    records = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        qid = str(row.get("id") or "")
+        if qid not in bank or qid in records:
+            raise ValueError(f"逐题记录 ID 未知或重复 {qid!r}")
+        if "question" in row and row["question"] != bank[qid]["question"]:
+            raise ValueError(f"题干不一致 {qid!r}")
+        result = dict(row.get("result", row) or {})
+        if row.get("error"):
+            result["error"] = row["error"]
+        records[qid] = result
+    replayed = [evaluate_result(q, records.get(q["id"], {"error": "missing_record"}))
+                for q in questions]
+    scores = [r["score"] for r in replayed]
+    return {"records": replayed, "scores": scores, "metrics": summarize_scores(scores, questions),
+            "evidence_summary": evidence_summary(replayed)}
+
+
 def recalculate_file(input_path, questions_file=None, output_path=None) -> dict:
-    """B0/B1 离线重算入口：读已有结果 JSON，按新规则重算，不跑 agent。"""
-    payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
+    """离线重算旧 JSON 或逐行 {id, question, result}。仅在评分之后附加诊断。"""
     questions = load_questions(questions_file) if questions_file else None
-    out = recalculate_results(payload, questions)
+    path = Path(input_path)
+    text = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".jsonl":
+        out = _replay_jsonl(text, questions)
+    else:
+        out = recalculate_results(json.loads(text), questions)
     if output_path:
         Path(output_path).write_text(
             json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -540,6 +573,7 @@ def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
     summary["vlm"] = vlm_summary(records)
     summary["multiturn"] = multiturn_summary(records)
     summary["timing"] = timing_summary(records)
+    summary["evidence_summary"] = evidence_summary(single_records)
     summary["metrics"] = metrics
 
     results_json.write_text(
@@ -600,7 +634,7 @@ if __name__ == "__main__":
     parser.add_argument("--allow-vlm", action="store_true", help="显式授权 VLM 读图")
     parser.add_argument("--expected-chunk-count", type=int, default=None)
     parser.add_argument("--recalculate", default=None,
-                        help="离线重算已有结果 JSON（B0/B1），不跑 agent")
+                        help="离线重算 JSON 或逐题 JSONL（须配 --questions），不跑 agent")
     parser.add_argument("--output-json", default=None)
     parser.add_argument("--output-md", default=None)
     args = parser.parse_args()

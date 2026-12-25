@@ -602,10 +602,8 @@ def context_budget_indices(chunks: list, max_chars: int = None,
     规则（总量未超限时原样返回，单篇默认路径行为不变）：
     - 分组：优先按 chunk 的 subtask_id（executor 打标），没有则按
       source 分组；组内名次 = 原顺序（融合排名 + 邻接在后）。
-    - 锚点优先：每组前 2 条非邻接片段必保；问题点名的论文再各保
-      第 1 条非邻接片段（跨篇事实常在点名论文的摘要页，子任务查询
-      泛化时它在组内排名靠后，只保子任务锚点会把整篇的入口砍掉）。
-      不点名的来源不保——无关来源太多，全保会把预算吃光。
+    - 先保各组首条主片段，再补尚未出现的点名论文，然后保组内第二条、
+      点名论文的起始页及相邻内容。未点名来源不额外占用名额。
     - 其余按有效名次轮转：非邻接用组内名次；邻接片段是补主片段
       下文的，名次按它在组内邻接序列中的位置 +2 惩罚——邻接头部
       （补排名靠前主片段的）仍可竞争，尾部邻接先被砍。
@@ -622,7 +620,7 @@ def context_budget_indices(chunks: list, max_chars: int = None,
         return c.get("subtask_id") if use_subtask else c.get("source")
 
     group_order = {}
-    meta = []  # (index, group_idx, effective_rank, is_adjacent, is_anchor)
+    meta = []  # (index, group_idx, effective_rank, is_adjacent, tier)
     named = set(_named_papers(
         query, sorted({c.get("source") for c in chunks if c.get("source")})))
     # 点名论文锚点取该篇页码最小的主片段（通常是摘要页，跨篇事实
@@ -636,6 +634,7 @@ def context_budget_indices(chunks: list, max_chars: int = None,
             named_anchor_idx[c["source"]] = i
     counters = {}
     adj_counters = {}
+    first_sources = set()
     for i, c in enumerate(chunks):
         g = group_key(c)
         if g not in group_order:
@@ -645,32 +644,33 @@ def context_budget_indices(chunks: list, max_chars: int = None,
             j = adj_counters.get(g, 0)
             adj_counters[g] = j + 1
             eff_rank = j + 2
-            tier = 2
+            tier = 3
         else:
             r = counters.get(g, 0)
             counters[g] = r + 1
             eff_rank = r
-            if r < 2:
+            if r == 0:
+                first_sources.add(c.get("source"))
                 tier = 0
-            elif named_anchor_idx.get(c.get("source")) == i:
-                tier = 1
-            else:
+            elif r == 1:
                 tier = 2
+            else:
+                tier = 3
         meta.append([i, group_order[g], eff_rank, is_adj, tier])
-    # 点名论文锚点的邻接伴随片段同层保留：跨篇事实的原句常跨 chunk
-    # 边界，只保主片段、砍掉下文，quote 仍拼不全（离线 Q32/Q35）。
+    # 同一子任务里可能有多篇。先补齐缺少的来源，再分配同篇的额外片段。
     for m in meta:
         if m[0] not in named_anchor_idx.values() or m[3]:
             continue
         anchor = chunks[m[0]]
+        m[4] = min(m[4], 2 if anchor["source"] in first_sources else 1)
         for other in meta:
             c = chunks[other[0]]
-            if (other[3] and other[4] == 2
+            if (other[3] and other[4] == 3
                     and c.get("source") == anchor.get("source")
                     and (c.get("chunk_start", 0)
                          > anchor.get("chunk_start", 0)
                          or c.get("page", 0) > anchor.get("page", 0))):
-                other[4] = 1
+                other[4] = 2
                 break
     # 锚点层最先，其余按 (有效名次, 组序, 是否邻接) 轮转
     priority = sorted(
@@ -679,10 +679,21 @@ def context_budget_indices(chunks: list, max_chars: int = None,
     )
     kept_idx = set()
     used = 0
-    for i, _g, _r, _adj, _anchor in priority:
+    for i, _g, _r, _adj, tier in priority:
+        if i in kept_idx:
+            continue
         n = len(chunks[i].get("text") or "")
         if kept_idx and used + n > max_chars:
-            continue
+            if tier != 1:
+                continue
+            # 缺失来源的首选段放不下时，先试同篇中仍能放下的主片段。
+            source = chunks[i]["source"]
+            i = next((j for j, c in enumerate(chunks)
+                      if c.get("source") == source and not c.get("adjacent")
+                      and used + len(c.get("text") or "") <= max_chars), None)
+            if i is None:
+                continue
+            n = len(chunks[i].get("text") or "")
         kept_idx.add(i)
         used += n
     return sorted(kept_idx)
@@ -726,29 +737,45 @@ def _source_author_year(source: str):
     return year, _norm_key(parts[1]) or None
 
 
-def _named_papers(query: str, sources: list) -> list:
-    """从问题里找出被点名的论文（返回源文件名列表，去重）。
-    规则：作者 key 长度 >= 4 时，出现在问题里即算点名；
-    短作者名（ge/ho/kia 这类，长度 < 4）必须作者和年份同时出现在问题里，
-    否则 "ge" 会误匹配 general/genetic 这类词。
-    同一 (作者, 年份) 有多篇时全算上（比如 Rutherford 2022 有脑生长和
-    精神病学框架两篇），检索层都取，回答员按内容区分。"""
-    q_norm = _norm_key(query)
-    q_tokens = set(_tokenize(query))
+def _named_papers(query: str, sources: list, *, for_filter: bool = False) -> list:
+    """按作者紧邻的引用年份消歧。同作者同年保留全部来源。
+
+    长姓未带年份时仍能作为上下文锚点，单篇硬过滤需要明确的作者和年份。
+    """
+    import unicodedata
+    # 去重音、统一全角括号，但保留汉字和标点，避免跨过其他词借用年份。
+    text = unicodedata.normalize("NFKD", query or "").lower()
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    citation_year = r"(?:\s+et\s+al\.?|\s*等人?)?(?:\s*,)?(?:\s*\()?\s*(\d{4})(?!\d)"
     named = []
+    bound = set()
+    mentions = set()
     for src in sources or []:
         year, author = _source_author_year(src)
         if not author:
             continue
-        hit = False
-        if len(author) >= 4:
-            if author in q_tokens or author in q_norm:
-                hit = True
-        else:
-            if year and author in q_tokens and year in q_tokens:
-                hit = True
-        if hit and src not in named:
+        # 文件名可能连写复姓，也可能只解析出连字符前半段。
+        surname = r"(?<![a-z0-9])" + "[ -]?".join(author) + r"(?:-[a-z]+)*(?![a-z])"
+        matches = list(re.finditer(surname + citation_year, text))
+        years = {m.group(1) for m in matches}
+        if year in years:
+            bound.add(src)
+            mentions.update(m.span(1) for m in matches if m.group(1) == year)
+        elif years or len(author) < 4 or not re.search(surname, text):
+            continue
+        if src not in named:
             named.append(src)
+    if for_filter:
+        if not bound or len(bound) != len(named):
+            return []
+        # 比较对象未全部解析时，不能把整题的检索限制到唯一碰巧命中的论文。
+        if any(m.span(1) not in mentions for m in re.finditer(r"[a-z]" + citation_year, text)):
+            return []
+        if re.search(r"\d{4}\)?\s*(?:和|与|and|or|[,、/&])\s*\(?\d{4}", text):
+            return []
+        if len(named) == 1 and re.search(
+                r"比较|对比|相比|两篇|另一|其他研究|\b(?:compar\w*|versus|vs)\b", text):
+            return []
     return named
 
 
@@ -807,17 +834,17 @@ def _comparison_content_query(query: str, named: list) -> str:
 def _retrieve_per_paper(collection, vector_query: str, tokens: list, named: list, top_k: int) -> list:
     """多篇点名时的检索：每篇各取一份证据再合并。
     每篇：向量（where 过滤）+ BM25（source 过滤）各取一个候选池，
-    RRF 融合取 per_paper_k 个；各篇结果拼起来，调用方再按原有逻辑
-    组装（去重 + 12000 字预算截断）。per_paper_k 保证每篇至少 2 条，
-    总数和 top_k 差不多。某篇取不到时返回空，不硬凑。"""
+    RRF 融合取 per_paper_k 个；按名次轮转，避免第一篇占满字符预算。
+    各篇内部顺序保持不变，短列表耗尽后继续取其他篇。"""
+    from itertools import zip_longest
+
     per_paper_k = max(2, top_k // max(1, len(named)))
-    all_chunks = []
+    pools = []
     for src in named:
         v = _vector_chunks(collection, vector_query, limit=RRF_POOL_PER_SIDE, where={"source": src})
         k = _keyword_chunks(collection, tokens, limit=RRF_POOL_PER_SIDE, source=src)
-        fused = _rrf_fuse([v, k], top_k=per_paper_k)
-        all_chunks.extend(fused)
-    return all_chunks
+        pools.append(_rrf_fuse([v, k], top_k=per_paper_k))
+    return [c for group in zip_longest(*pools) for c in group if c is not None]
 
 
 def _store_count(collection):
@@ -981,7 +1008,7 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
 
     degradations = []
     try:
-        named = _named_papers(query, _distinct_sources(collection))
+        named = _named_papers(query, _distinct_sources(collection), for_filter=True)
     except RetrievalError as e:
         named = []
         degradations.append({"kind": "source_list_unavailable", "error": str(e),
@@ -1007,14 +1034,18 @@ def retrieve_with_status(query: str, top_k: int = 10, llm_call=None) -> dict:
     else:
         vector_chunks, keyword_chunks = [], []
         failures = []
+        # 单篇复用原融合和降级逻辑，两路同时限定来源，避免一路失败时混入他篇。
+        source = named[0] if len(named) == 1 else None
+        vector_filter = {"where": {"source": source}} if source else {}
+        keyword_filter = {"source": source} if source else {}
         try:
-            vector_chunks = _vector_chunks(collection, vector_query, limit=pool_per_side)
+            vector_chunks = _vector_chunks(collection, vector_query, limit=pool_per_side, **vector_filter)
         except RetrievalError as e:
             failures.append(e)
             degradations.append({"kind": "vector_retrieval_failed", "error": str(e),
                                  "error_code": e.error_code})
         try:
-            keyword_chunks = _keyword_chunks(collection, tokens, limit=pool_per_side)
+            keyword_chunks = _keyword_chunks(collection, tokens, limit=pool_per_side, **keyword_filter)
         except RetrievalError as e:
             failures.append(e)
             degradations.append({"kind": "keyword_retrieval_failed", "error": str(e),

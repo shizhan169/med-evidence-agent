@@ -46,6 +46,33 @@ def test_budget_disabled_when_nonpositive():
     assert apply_context_budget(chunks, max_chars=0) == chunks
 
 
+def test_per_paper_pool_survives_early_cutoff(monkeypatch):
+    from app import rag
+    papers = ["2015-orchid-notes.pdf", "2016-cedar-notes.pdf"]
+
+    def vector(collection, query, limit, where):
+        src = where["source"]
+        return [{"source": src, "page": i, "text": "abc", "id": f"{src}-{i}"}
+                for i in range(1, 4 if src == papers[0] else 2)]
+
+    monkeypatch.setattr(rag, "_vector_chunks", vector)
+    monkeypatch.setattr(rag, "_keyword_chunks", lambda *a, **kw: [])
+    pool = rag._retrieve_per_paper(None, "growth", [], papers, top_k=6)
+    assert [c["source"] for c in rag._assemble_context(pool, max_chars=6)] == papers
+    assert [c["page"] for c in pool if c["source"] == papers[0]] == [1, 2, 3]
+
+
+def test_budget_reserves_space_for_each_named_paper_before_second_hit():
+    papers = ["2015-orchid-notes.pdf", "2016-cedar-notes.pdf"]
+    chunks = [{"source": src, "page": i, "text": "abc", "subtask_id": task}
+              for task in ("first", "second")
+              for i, src in enumerate([papers[0], papers[0], papers[1]], 1)]
+    kept = apply_context_budget(chunks, 9, query="Orchid 2015 vs Cedar 2016")
+    assert {c["source"] for c in kept} == set(papers)
+    assert {c["subtask_id"] for c in kept} == {"first", "second"}
+    assert kept == [chunks[0], chunks[2], chunks[3]]
+
+
 def test_budget_caps_planner_merge_and_keeps_anchors():
     chunks = _planner_chunks()
     kept = apply_context_budget(chunks, max_chars=12000)
@@ -58,6 +85,15 @@ def test_budget_caps_planner_merge_and_keeps_anchors():
     # 返回保持原顺序
     idx = [chunks.index(c) for c in kept]
     assert idx == sorted(idx)
+
+
+def test_missing_paper_can_use_shorter_hit_if_its_first_hit_does_not_fit():
+    a, b = "2015-orchid-notes.pdf", "2016-cedar-notes.pdf"
+    chunks = [{"source": src, "page": i, "text": "x"*size, "subtask_id": task}
+              for i, (src, size, task) in enumerate([
+                  (a, 3, "X"), (a, 3, "X"), (b, 5, "X"), (b, 3, "X"), (a, 3, "Y")])]
+    assert apply_context_budget(chunks, 9, "Orchid 2015 vs Cedar 2016") == [
+        chunks[0], chunks[3], chunks[4]]
 
 
 def test_budget_drops_tail_adjacent_before_head_main():

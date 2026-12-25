@@ -390,8 +390,8 @@ def test_retrieve_per_paper_each_paper_contributes(monkeypatch):
         assert src in got, f"{src} 没进检索池"
 
 
-def test_retrieve_single_paper_uses_global_path(monkeypatch):
-    # 只点名一篇时走原有全局逻辑，不按篇取（_vector/_keyword 不带 where/source）。
+def test_retrieve_author_without_year_uses_global_path(monkeypatch):
+    # 只点作者、没有明确年份时保留全局检索。
     seen = {}
 
     def fake_vector(collection, query, limit, where=None):
@@ -403,14 +403,100 @@ def test_retrieve_single_paper_uses_global_path(monkeypatch):
         return [_c("b", "beta")]
 
     monkeypatch.setattr(rag, "get_collection", lambda: object())
-    monkeypatch.setattr(rag, "_distinct_sources", lambda c: _SOURCES)
+    monkeypatch.setattr(rag, "_distinct_sources", lambda c: ["2011-amber-winter.pdf"])
     monkeypatch.setattr(rag, "_vector_chunks", fake_vector)
     monkeypatch.setattr(rag, "_keyword_chunks", fake_keyword)
     monkeypatch.setattr(rag, "_get_reranker", lambda: None)
-    out = rag.retrieve("Bethlehem 2022 的脑图谱研究共汇集了多少 MRI 扫描？", top_k=10)
+    out = rag.retrieve("What did Amber measure?", top_k=10)
     assert seen["where"] is None
     assert seen["source"] is None
     assert [x["text"] for x in out] == ["alpha", "beta"]
+
+
+_FICTIONAL_SOURCES = [
+    "2019-norvale-pollen.pdf",
+    "2021-norvale-frost.pdf",
+    "2021-norvale-dew.pdf",
+    "2021-zi-seeds.pdf",
+    "2020-daverra-roots.pdf",
+    "2022-ryl-leaf-stems.pdf",
+]
+
+
+@pytest.mark.parametrize(("query", "indices"), [
+    ("Norvale 2019 与 Zi 2021 分别观察到什么？", [0, 3]),
+    ("Norvale 2021 的两个试验", [1, 2]),
+    ("Norvale (2019) and Norvale (2021)", [0, 1, 2]),
+    ("Norvale 2017", []),
+    ("Zi 的实验从 2021 年开始", []),
+    ("Zi 与 Norvale 2021 有何不同？", [1, 2]),
+    ("Supernorvale 2019", []),
+])
+def test_paper_year_is_local_to_author(query, indices):
+    assert rag._named_papers(query, _FICTIONAL_SOURCES) == [
+        _FICTIONAL_SOURCES[i] for i in indices
+    ]
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("Norvale 2019 的花粉数是多少？", [0]),
+    ("Norvale 2019 的样本量和年龄范围分别是多少？", [0]),
+    ("What did Nórvale et al. (2019) measure?", [0]),
+    ("Zi（2021）报告了什么？", [3]),
+    ("Da Verra 等人（2020）如何采样？", [4]),
+    ("Ryl-Leaf 2022 样本量", [5]),
+    ("Norvale 2021 的发现", [1, 2]),
+    ("Compare Norvale 2019 and Zi 2021", [0, 3]),
+    ("Norvale 的实验持续到 2019 年", []),
+    ("Zi observed trees aged 2021 years", []),
+    ("比较 Norvale 2019 与另一篇研究", []),
+    ("Compare Norvale 2019 with an earlier report", []),
+    ("Norvale 2019 和 Unknown 2020 各有多少样本？", []),
+    ("Norvale 2019 和 2021 两项研究的结果", []),
+    ("Norvale 2021 和 2019 的结果", []),
+    ("Norvale 2021 和 Unknown 2020 的结果", []),
+    ("Norvale 和 Zi 2021 对比", []),
+])
+def test_explicit_paper_filters_both_channels(monkeypatch, query, expected):
+    vector, keyword = [], []
+
+    def fake_vector(collection, query, limit, where=None):
+        vector.append(where)
+        return []
+
+    def fake_keyword(collection, tokens, limit, source=None):
+        keyword.append(source)
+        return []
+
+    monkeypatch.setattr(rag, "get_collection", lambda: object())
+    monkeypatch.setattr(rag, "_distinct_sources", lambda c: _FICTIONAL_SOURCES)
+    monkeypatch.setattr(rag, "_vector_chunks", fake_vector)
+    monkeypatch.setattr(rag, "_keyword_chunks", fake_keyword)
+    monkeypatch.setattr(rag, "_get_reranker", lambda: None)
+    monkeypatch.setattr(rag, "_adjacent_chunks", lambda *a, **kw: [])
+    monkeypatch.setattr("app.s3_quality.s3_retrieval_mode", lambda: "adjacent")
+    result = rag.retrieve_with_status(query)
+    assert result["status"] == "zero_hit"
+    sources = [_FICTIONAL_SOURCES[i] for i in expected]
+    assert vector == ([{"source": s} for s in sources] or [None])
+    assert keyword == (sources or [None])
+
+
+def test_single_paper_keeps_source_when_vector_unavailable(monkeypatch):
+    def unavailable(collection, query, limit, where=None):
+        raise rag.RetrievalDependencyError("synthetic failure")
+
+    def keyword(collection, tokens, limit, source=None):
+        return [{"id": "dew", "text": "Fictional result", "source": source, "page": 2}]
+
+    monkeypatch.setattr(rag, "get_collection", lambda: object())
+    monkeypatch.setattr(rag, "_distinct_sources", lambda c: _FICTIONAL_SOURCES)
+    monkeypatch.setattr(rag, "_vector_chunks", unavailable)
+    monkeypatch.setattr(rag, "_keyword_chunks", keyword)
+    monkeypatch.setattr("app.s3_quality.s3_retrieval_mode", lambda: "rrf10")
+    result = rag.retrieve_with_status("Norvale 2019")
+    assert result["status"] == "degraded"
+    assert [c["source"] for c in result["chunks"]] == [_FICTIONAL_SOURCES[0]]
 
 
 @pytest.mark.parametrize(("question", "expected_terms"), [
