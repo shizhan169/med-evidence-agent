@@ -51,14 +51,19 @@ def _status(record):
 def _question_change(prev: dict, new: dict):
     qid = new["id"]
     prev_status, new_status = _status(prev), _status(new)
-    # 应拒答题：refused 是正确终态，回答了是编造退步
+    prev_score, new_score = prev.get("score") or {}, new.get("score") or {}
+    if new_status == "error" and prev_status != "error":
+        return "regression", f"{qid}：上轮 {prev_status}，这轮 error"
+    if prev_score.get("status_conflict") or new_score.get("status_conflict"):
+        return None, ""
+    # 优先使用本次评分的拒答判定，兼容没有 score 的旧记录。
     if new.get("type") == "应拒答" or new.get("answerable") is False:
-        if prev_status == "refused" and new_status in ("verified", "partial"):
+        if (prev_score.get("refusal_correct", prev_status == "refused")
+                and new_score.get("fabrication", new_status in ("verified", "partial"))):
             return "regression", f"{qid}：上轮正确拒答，这轮回答了（编造）"
-        if prev_status in ("verified", "partial") and new_status == "refused":
+        if (prev_score.get("fabrication", prev_status in ("verified", "partial"))
+                and new_score.get("refusal_correct", new_status == "refused")):
             return "improvement", f"{qid}：上轮编造，这轮正确拒答"
-        if new_status == "error" and prev_status != "error":
-            return "regression", f"{qid}：上轮 {prev_status}，这轮 error"
         return None, ""
     if prev_status != new_status:
         if prev_status in ("verified", "partial") and new_status == "refused":
@@ -69,8 +74,8 @@ def _question_change(prev: dict, new: dict):
             return "regression", f"{qid}：状态 {prev_status} → {new_status}"
         return "improvement", f"{qid}：状态 {prev_status} → {new_status}"
     # 同状态下看新维度；旧记录缺字段时跳过，不误报
-    prev_score, new_score = prev.get("score") or {}, new.get("score") or {}
-    for key, label in (("citation_pair_recall", "正文引用配对召回"),
+    for key, label in (("fully_correct", "整题通过"),
+                       ("citation_pair_recall", "正文引用配对召回"),
                        ("fact_coverage", "必答事实覆盖")):
         pv, nv = prev_score.get(key), new_score.get(key)
         if pv is not None and nv is not None and pv != nv:
@@ -90,7 +95,7 @@ def _question_change(prev: dict, new: dict):
         return "regression", f"{qid}：路由对变错"
     if prev_route is False and new_route is True:
         return "improvement", f"{qid}：路由错变对"
-    status_cn = {"full": "完全命中", "partial": "不完全命中", "miss": "未命中"}
+    status_cn = {"full": "完全命中", "partial": "不完全命中", "miss": "未命中", "none": "无标注"}
     prev_cs, new_cs = prev.get("citation_status"), new.get("citation_status")
     if prev_cs and new_cs and prev_cs != new_cs:
         order = {"full": 2, "partial": 1, "miss": 0}
@@ -151,6 +156,8 @@ def baseline_verdict(new_summary: dict, regressions: list, thresholds: dict = No
     if errors > limits["max_errors"]:
         reasons.append(f"error {errors} 题，超过基线门槛 {limits['max_errors']}")
     fabrications = metrics.get("fabrication_count", 0)
+    if metrics.get("status_conflicts"):
+        reasons.append("回答正文与终态冲突，需先复核")
     if fabrications > limits["max_fabrications"]:
         reasons.append(f"编造 {fabrications} 次，超过基线门槛 {limits['max_fabrications']}")
     violations = metrics.get("forbidden_tool_violations", 0)
@@ -273,13 +280,11 @@ def main(questions_file=None, allow_network: bool = False,
         print("结论：" + ("S1 基线通过" if passed else "S1 基线不通过：" + "；".join(reasons)))
         return 0 if passed else 1
     prev_summary = {**prev.get("summary", {}), "metrics": prev.get("metrics", {})}
-    # 上一轮是旧口径时先离线重算再对比，避免旧候选引用口径误报
-    if not prev.get("metrics"):
-        prev_recalc = recalculate_results(prev)
-        prev_records = prev_recalc["records"]
-        prev_summary = {**prev_summary, "metrics": prev_recalc["metrics"]}
-    else:
-        prev_records = prev["records"]
+    # 用当前规则重算旧答卷，不能沿用旧版本残留的 metrics 与 score。
+    questions = run_eval.load_questions(questions_file) if questions_file else None
+    prev_recalc = recalculate_results(prev, questions, evaluate=run_eval.evaluate_result)
+    prev_records = prev_recalc["records"]
+    prev_summary["metrics"] = prev_recalc["metrics"]
     print("上一轮：" + _summary_line(prev_summary))
     comparison = compare_records(prev_records, new["records"])
     passed, reasons = baseline_verdict(new_summary, comparison["regressions"])

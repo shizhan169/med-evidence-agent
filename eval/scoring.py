@@ -14,7 +14,7 @@
 评分原则：
 - error / partial / refused / verified 互斥；缺记录/无终态记 error，
   error 占总分母。
-- 引用分只认正文实际引用（actual_citations 或从 answer 解析），
+- 引用分只认回答正文解析出的引用，
   candidate_chunks/candidate_citations/旧 citations 候选列表不给分。
 - 必答事实内容无法确定性判定时标 needs_review，fully_correct=None，
   不冒充通过。
@@ -24,6 +24,9 @@ import json
 import re
 from pathlib import Path
 
+from eval import quantities
+
+SCORER_VERSION = "unified/1.0"
 STATUSES = ("verified", "partial", "refused", "error")
 
 # ---- 旧题兼容迁移（显式标注，非主逻辑） ----
@@ -44,7 +47,7 @@ LEGACY_FIGURE_PREFIXES = ("F", "FR")
 BLOCK_RE = re.compile(r"^###\s+(Q\d+|R\d+|FR\d+|F\d+|T\d+)\s*$", re.M)
 FIELD_RE = re.compile(r"^(问题|类型|预期答案|预期来源|拒答原因)：(.*)$")
 SOURCE_RE = re.compile(r"^(.+\.pdf)\s+p\.(.+)$")
-CITE_RE = re.compile(r"(?:\[?来源：)?([^\s\[\]；,：]+\.pdf)\s+p\.(\d+)")
+CITE_RE = re.compile(r"(?:\[?来源[：:]\s*)?([^\s\[\]；,：:]+\.pdf)\s+p\.(\d+)")
 PMID_RE = re.compile(r"PubMed\s*PMID[:：]?\s*(\d+)")
 _NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
@@ -202,7 +205,7 @@ def load_questions(path) -> list:
     path = Path(path)
     if path.suffix == ".jsonl":
         questions = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if line:
                 questions.append(normalize_question(json.loads(line)))
@@ -216,12 +219,7 @@ def is_refusal(answer: str) -> bool:
 
 
 def extract_actual_citations(answer: str, result: dict = None) -> list:
-    """正文实际引用。result 带 actual_citations 时用它（agent 已按正文
-    解析）；否则从 answer 文本解析。旧记录的 citations 是候选列表，
-    绝不拿来当实际引用。"""
-    result = result or {}
-    if isinstance(result.get("actual_citations"), list):
-        return [dict(c) for c in result["actual_citations"]]
+    """重新解析可见正文，避免缓存的 actual_citations 与答案不一致。"""
     out, seen = [], set()
     for m in CITE_RE.finditer(answer or ""):
         key = (m.group(1), int(m.group(2)))
@@ -304,28 +302,18 @@ def _numbers(text):
 
 
 def _parse_tolerance(tolerance):
-    """容差可为数值、'exact' 或 '±0.15 (figure reading)' 类字符串。"""
+    """返回绝对和相对容差。只有显式百分比才随目标值缩放。"""
     if isinstance(tolerance, (int, float)):
-        return float(tolerance)
+        return max(0, float(tolerance)), 0
     if isinstance(tolerance, str):
-        m = re.search(r"±\s*(\d+(?:\.\d+)?)", tolerance)
+        m = re.search(r"±\s*(\d+(?:\.\d+)?)\s*([%％]?)", tolerance)
         if m:
-            return float(m.group(1))
-    return 0.0
+            return (0, float(m[1]) / 100) if m[2] else (float(m[1]), 0)
+    return 0, 0
 
 
-# 单位同义词（S3.4 评分器侧）：B1 Q01/Q07 假阴性——答案写“123,984例”
-# “653名”，金标准单位是“次/人”，字面匹配判错。同义词组与线上核查共用
-# app.s3_quality.UNIT_SYNONYMS 口径；此处内联避免 eval 依赖 app 包路径。
-_UNIT_SYNONYMS = {
-    "次": {"次", "例"}, "例": {"例", "次"},
-    "人": {"人", "名", "位"}, "名": {"名", "人", "位"},
-    "岁": {"岁", "年"}, "年": {"年"},
-    "%": {"%", "％", "百分之"}, "天": {"天", "日"},
-    "小时": {"小时", "h"},
-}
+_UNIT_SYNONYMS = quantities.ALIASES
 
-# 定性事实的评价/方向词：事实与答案须同词（不相关≠相关，单独成词）
 _QUALITATIVE_TERMS = (
     "不相关", "相关", "很小", "显著", "低估", "高估", "增加", "减少",
     "上升", "下降", "扩大", "缩小", "最早", "最晚", "峰值", "加速",
@@ -338,17 +326,17 @@ _QUALITATIVE_STOP_BIGRAMS = {
 
 
 def _qualitative_covered(text, answer):
-    """定性事实确定性判定（S3.4）：评价/方向词同词 + 主体二元组重合。
-    判不了返回 None（needs_review），不冒充通过；明确反向返回 False。
-    B1 Q04-F1/Q06-F5 曾因无数值一律 needs_review（人工裁定实质全对）。"""
+    """只给有方向和主体证据的定性断言自动记分。"""
     ans = answer or ""
     fact_terms = [t for t in _QUALITATIVE_TERMS if t in text]
-    # “不相关”包含“相关”：事实是不相关时，答案只有相关（无不）算反向
-    if "不相关" in text and "不相关" not in ans and "相关" in ans:
-        return False
-    if "相关" in text and "不相关" not in text and "不相关" in ans \
-            and ans.count("相关") == ans.count("不相关"):
-        return False
+    for term in fact_terms:
+        if term == "不相关" or term not in ans:
+            continue
+        negative = r"(?:不|未|无|没有)" + term
+        if bool(re.search(negative, ans)) != bool(re.search(negative, text)):
+            return False
+    if not all(t in ans for t in fact_terms):
+        return None
     bigrams = set()
     for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text):
         for i in range(len(seg) - 1):
@@ -356,39 +344,82 @@ def _qualitative_covered(text, answer):
             if bg not in _QUALITATIVE_STOP_BIGRAMS:
                 bigrams.add(bg)
     hit_bigrams = {b for b in bigrams if b in ans}
-    if fact_terms:
-        term_hit = any(t in ans for t in fact_terms)
-        if term_hit and len(hit_bigrams) >= 2:
-            return True
-        if not term_hit and len(hit_bigrams) >= max(2, len(bigrams) // 2):
-            return None  # 主体对但评价词缺失，人工看
-        return None
-    # 无评价/方向词的定性事实判不了（主体重合不等于结论一致），needs_review
-    return None
+    return True if fact_terms and len(hit_bigrams) >= 2 else None
+
+
+def _content(fact, text):
+    expected = fact.get("text") or ""
+    match = quantities.match(expected, text, fact.get("units") or "",
+                             _parse_tolerance(fact.get("tolerance")))
+    if match is None:
+        verdict = _qualitative_covered(expected, text)
+        return verdict, {True: "matched", False: "contradiction", None: "qualitative_unclear"}[verdict]
+    if match.endswith("_unclear"):
+        return None, match
+    return match == "matched", match
 
 
 def _fact_content_covered(fact, answer):
-    """确定性内容判定：事实文本里的数值（排除年份样数值）须在答案中
-    容差内出现，units 若给出须出现（同义词口径）。定性事实走
-    _qualitative_covered；判不了返回 None（needs_review）。"""
-    text = fact.get("text") or ""
-    units = (fact.get("units") or "").strip()
-    wanted = [n for n in _numbers(text) if not (1900 <= n <= 2099 and float(n).is_integer())]
-    if not wanted:
-        return _qualitative_covered(text, answer)
-    got = _numbers(answer)
-    tol = _parse_tolerance(fact.get("tolerance"))
-    for w in wanted:
-        if not any(abs(g - w) <= max(tol, abs(w) * tol if tol < 1 else 0) for g in got):
-            return False
-    if units and units != "qualitative":
-        # 复合单位（人/岁、%/年）按分量出现判定，同义词算出现
-        parts = [u for u in units.split("/") if u]
-        for part in parts:
-            options = _UNIT_SYNONYMS.get(part, {part})
-            if not any(o in (answer or "") for o in options):
-                return False
-    return True
+    return _content(fact, PMID_RE.sub("", CITE_RE.sub("", answer)))[0]
+
+
+def _claims(answer):
+    """绑定后置引用，保留原文位置以便核对。相邻的多条引用共用前一句。"""
+    claims, start = [], 0
+    for m in re.finditer(CITE_RE.pattern + "|" + PMID_RE.pattern, answer):
+        key = (m[1], int(m[2])) if m[1] else ("PubMed", m[3])
+        part = answer[start:m.start()].strip(" \t\r\n[],，；;。！？*")
+        if not part and claims:
+            claims[-1][1].add(key)
+        elif part:
+            sentence = re.split(r"[。！？；;\n]", part)[-1].strip()
+            claims.append((sentence, {key}, answer.rfind(sentence, start, m.start())))
+        start = m.end()
+    return claims
+
+
+def _windows(claims, groups):
+    """只在同一证据组内聚合连续分句，不能从别处借数字或页码。"""
+    # 先检查所有单句。只扩展每个起点仍在同一证据组内的连续窗口。
+    for group in groups:
+        keys = [_evidence_key(ev) for ev in group]
+        active = [(i, set()) for i in range(len(claims))]
+        width = 0
+        while active and keys:
+            next_active = []
+            for start, used in active:
+                end = start + width
+                text, cited, pos = claims[end]
+                if not all(any(_key_matches(c, k) for k in keys) for c in cited):
+                    continue
+                used.update(cited)
+                if all(any(_key_matches(c, k) for c in used) for k in keys):
+                    yield "。".join(c[0] for c in claims[start:end+1]), [claims[start][2], pos + len(text)]
+                if end + 1 < len(claims):
+                    next_active.append((start, used))
+            active = next_active
+            width += 1
+
+
+def _judge_fact(fact, claims, actual_keys, answered):
+    evidence = _fact_evidence_covered(fact, actual_keys)
+    best, reason, span = False, "not_answered", None
+    if answered and evidence is None:
+        best, reason = None, "no_evidence_annotation"
+    elif answered and not evidence:
+        reason = "citation_miss"
+    elif answered:
+        reason = "unbound_citation"
+        for text, window in _windows(claims, fact["evidence_groups"]):
+            matched, why = _content(fact, text)
+            if matched is True:
+                best, reason, span = True, why, window
+                break
+            if matched is None or span is None:
+                best, reason, span = matched, why, window
+    return {"id": fact.get("id"), "evidence_covered": evidence, "content_covered": best,
+            "verdict": {True: "pass", False: "fail", None: "needs_review"}[best],
+            "needs_review": best is None, "reason": reason, "claim_span": span}
 
 
 def _route_labels(route):
@@ -473,18 +504,11 @@ def score_record(question: dict, result: dict = None) -> dict:
         actual = []
     actual_keys = [_citation_key(c) for c in actual]
 
-    fact_scores = []
-    for fact in q["required_facts"]:
-        evidence_covered = _fact_evidence_covered(fact, actual_keys)
-        content_covered = (
-            _fact_content_covered(fact, answer)
-            if status in ("verified", "partial") else False)
-        fact_scores.append({
-            "id": fact.get("id"),
-            "evidence_covered": evidence_covered,
-            "content_covered": content_covered,
-            "needs_review": content_covered is None and status in ("verified", "partial"),
-        })
+    # 终态原样计数。正文与 verified 矛盾时不能仅靠状态断言编造或拒答成功。
+    conflict = status == "verified" and (not answer.strip() or is_refusal(answer))
+    answered = status in ("verified", "partial") and not conflict
+    claims = _claims(answer) if answered else []
+    fact_scores = [_judge_fact(f, claims, actual_keys, answered) for f in q["required_facts"]]
     evidence_judged = [f for f in fact_scores if f["evidence_covered"] is not None]
     evidence_covered_n = sum(1 for f in evidence_judged if f["evidence_covered"])
     citation_pair_recall = (
@@ -510,24 +534,23 @@ def score_record(question: dict, result: dict = None) -> dict:
     else:
         citation_pair_precision = None
 
-    content_values = [f["content_covered"] for f in fact_scores]
-    if status not in ("verified", "partial"):
+    passed = sum(f["verdict"] == "pass" for f in fact_scores)
+    pending = sum(f["needs_review"] for f in fact_scores)
+    fact_coverage = round(passed / len(fact_scores), 4) if fact_scores else None
+    if not answered:
         content_status = "not_answered"
-        fact_coverage = 0.0 if fact_scores else None
-    elif any(v is False for v in content_values):
+    elif any(f["verdict"] == "fail" for f in fact_scores):
         content_status = "failed"
-        judged = [v for v in content_values if v is not None]
-        fact_coverage = round(sum(1 for v in judged if v) / len(fact_scores), 4) if fact_scores else None
-    elif any(v is None for v in content_values) or not fact_scores:
+    elif pending or not fact_scores:
         content_status = "needs_review"
-        fact_coverage = None
     else:
         content_status = "covered"
-        fact_coverage = 1.0
 
     refusal_correct = None
     fabrication = False
-    if not q["answerable"]:
+    if conflict:
+        fabrication = None
+    elif not q["answerable"]:
         refusal_correct = status == "refused"
         fabrication = status in ("verified", "partial")
     elif status == "refused":
@@ -572,7 +595,9 @@ def score_record(question: dict, result: dict = None) -> dict:
     else:
         subtask_complete = True
 
-    if status == "error":
+    if conflict:
+        fully_correct = None
+    elif status == "error":
         fully_correct = False
     elif not q["answerable"]:
         fully_correct = bool(refusal_correct) and not forbidden_executed
@@ -586,12 +611,16 @@ def score_record(question: dict, result: dict = None) -> dict:
         fully_correct = False
     elif route_correct is False or tool_correct is False or forbidden_executed:
         fully_correct = False
-    elif content_status == "needs_review" or subtask_complete is None:
+    elif (content_status == "needs_review" or subtask_complete is None
+          or (q["allowed_routes"] and route_correct is None)
+          or ((required_tools or forbidden_tools) and tool_correct is None)):
         fully_correct = None
     else:
         fully_correct = True
 
     return {
+        "scorer_version": SCORER_VERSION,
+        "status_conflict": conflict,
         "id": q["id"],
         "legacy_id": q["legacy_id"],
         "status": status,
@@ -604,7 +633,7 @@ def score_record(question: dict, result: dict = None) -> dict:
         "required_facts": fact_scores,
         "fact_coverage": fact_coverage,
         "content_status": content_status,
-        "needs_review": content_status == "needs_review",
+        "needs_review": bool(pending) or fully_correct is None,
         "refusal_correct": refusal_correct,
         "fabrication": fabrication,
         "route": route,
@@ -621,24 +650,43 @@ def score_record(question: dict, result: dict = None) -> dict:
 
 def summarize_scores(scores: list, questions: list = None) -> dict:
     """汇总新指标。分母 = 题目总数（error 在内），缺记录已由调用方补 error。"""
-    total = len(questions) if questions is not None else len(scores)
-    counts = {s: 0 for s in STATUSES}
-    for score in scores:
-        if score.get("status") in counts:
-            counts[score["status"]] += 1
-    # 记录数少于题数时，差额按 error 计入分母
-    if sum(counts.values()) < total:
-        counts["error"] += total - sum(counts.values())
+    if any(s.get("scorer_version") != SCORER_VERSION for s in scores):
+        raise ValueError("评分版本不一致，请从原始回答统一重算")
+    if questions is not None:
+        bank = [normalize_question(q) for q in questions]
+        by_id = align_records(scores, bank)
+        scores = [by_id.get(q["id"]) or score_record(q) for q in bank]
+        for q, score in zip(bank, scores):
+            if ([f["id"] for f in q["required_facts"]] != [f["id"] for f in score["required_facts"]]
+                    or score["answerable"] != q["answerable"]):
+                raise ValueError(f"评分与题库标注不一致 {q['id']!r}")
+    total = len(scores)
+    counts = {s: sum(r["status"] == s for r in scores) for s in STATUSES}
 
     def rate(n, d):
         return round(n / d, 4) if d else 0.0
 
     answerable = [s for s in scores if s.get("answerable")]
     unanswerable = [s for s in scores if not s.get("answerable")]
-    citation_judged = [s for s in scores if s.get("citation_pair_recall") is not None]
     route_judged = [s for s in scores if s.get("route_correct") is not None]
-    fact_judged = [s for s in scores if s.get("fact_coverage") is not None]
+    facts = [f for s in scores for f in s["required_facts"]]
+    passed = sum(f["verdict"] == "pass" for f in facts)
+    pending = sum(f["needs_review"] for f in facts)
+    annotated = [f for f in facts if f["evidence_covered"] is not None]
+    cited = sum(f["evidence_covered"] for f in annotated)
     return {
+        "scorer_version": SCORER_VERSION,
+        "facts_pass": passed,
+        "facts_total": len(facts),
+        "facts_needs_review": pending,
+        "facts_fail": len(facts) - passed - pending,
+        "fact_coverage": rate(passed, len(facts)) if facts else None,
+        "citation_hits": cited,
+        "citation_total": len(annotated),
+        "citation_pair_recall": rate(cited, len(annotated)) if annotated else None,
+        "answerable_fully_correct": sum(s["fully_correct"] is True for s in answerable),
+        "false_refusals": sum(s["status"] == "refused" for s in answerable),
+        "status_conflicts": sum(s["status_conflict"] for s in scores),
         "total": total,
         "status_counts": counts,
         "verified_rate": rate(counts["verified"], total),
@@ -652,13 +700,7 @@ def summarize_scores(scores: list, questions: list = None) -> dict:
         "refusal_accuracy": rate(
             sum(1 for s in unanswerable if s.get("refusal_correct")), len(unanswerable)),
         "fabrication_count": sum(1 for s in scores if s.get("fabrication")),
-        "citation_pair_recall": (
-            round(sum(s["citation_pair_recall"] for s in citation_judged)
-                  / len(citation_judged), 4) if citation_judged else None),
         "citation_full_count": sum(1 for s in scores if s.get("citation_status") == "full"),
-        "fact_coverage": (
-            round(sum(s["fact_coverage"] for s in fact_judged) / len(fact_judged), 4)
-            if fact_judged else None),
         "needs_review_count": sum(1 for s in scores if s.get("needs_review")),
         "route_total": len(route_judged),
         "route_correct": sum(1 for s in route_judged if s["route_correct"]),
@@ -695,17 +737,39 @@ def _question_from_record(record: dict) -> dict:
         "refusal_reason": record.get("refusal_reason") or record.get("refuse_reason", ""),
         "similarity_group": record.get("similarity_group", ""),
         "source_papers": record.get("source_papers"),
-        "metadata_source": "legacy_migration",
+        "metadata_source": record.get("metadata_source") or "legacy_migration",
     })
 
 
-def recalculate_results(payload, questions: list = None) -> dict:
-    """离线重算已有结果 JSON（B0/B1）：不跑 agent、不重跑路由。
+def align_records(rows, questions):
+    """所有格式只按主 ID 对齐。历史别名不能填补缺失记录。"""
+    bank = {q["id"]: q for q in questions}
+    if len(bank) != len(questions) or not all(bank):
+        raise ValueError("题库 ID 缺失或重复")
+    records = {}
+    for row in rows:
+        qid = str(row.get("id") or "")
+        if qid not in bank or qid in records:
+            raise ValueError(f"逐题记录 ID 未知或重复 {qid!r}")
+        result = dict(row)
+        if "result" in result:
+            inner = result.pop("result") or {}
+            if "id" in inner and str(inner["id"]) != qid:
+                raise ValueError(f"内外层 ID 不一致 {qid!r}")
+            result.update(inner)
+            if row.get("error"):
+                result["error"] = row["error"]
+        for item in (row, result):
+            if "question" in item and item["question"] != bank[qid]["question"]:
+                raise ValueError(f"题干不一致 {qid!r}")
+        records[qid] = result
+    return records
 
-    payload 是 {"records": [...], "summary"/"metrics": {...}} 或记录列表。
-    questions 给定时按 id/legacy_id 对齐，缺记录记 error；未给定时从
-    记录自身字段迁移题目元数据。返回 {metrics, scores, records}，
-    records 是原记录加 score 字段。
+
+def recalculate_results(payload, questions: list = None, *, evaluate=None) -> dict:
+    """离线重算已录制的响应。可传入 evaluate_result 同时更新逐题诊断。
+
+    题库给定时缺记录记 error；未给定时从旧版评测 JSON 恢复题目元数据。
     """
     if isinstance(payload, dict):
         records = payload.get("records") or []
@@ -713,33 +777,26 @@ def recalculate_results(payload, questions: list = None) -> dict:
     elif isinstance(payload, list):
         records, old_metrics = payload, {}
     else:
-        records, old_metrics = [], {}
+        raise ValueError("需要评测 JSON 或逐题记录列表")
 
     if questions is None:
+        if any("result" in r for r in records):
+            raise ValueError("逐题原始响应需要 --questions 指定完整题库")
         questions = [_question_from_record(r) for r in records]
-        by_id = {}
-        for r in records:
-            by_id.setdefault(str(r.get("id", "")), r)
-        scores, enriched = [], []
-        for q, r in zip(questions, records):
-            score = score_record(q, r)
-            scores.append(score)
-            enriched.append({**r, "score": score})
     else:
         questions = [normalize_question(q) for q in questions]
-        by_id = {}
-        for r in records:
-            for key in (r.get("id"), r.get("legacy_id")):
-                if key:
-                    by_id.setdefault(str(key), r)
-        scores, enriched = [], []
-        for q in questions:
-            record = by_id.get(str(q["id"])) or by_id.get(str(q["legacy_id"]))
-            score = score_record(q, record)
-            scores.append(score)
-            enriched.append({**(record or {"id": q["id"]}), "score": score})
-
-    metrics = summarize_scores(scores, questions)
+        if questions and all(q["answerable"] and not q["required_facts"] for q in questions):
+            raise ValueError("题库仅含问题，重算需要包含必答事实和证据组的完整题库")
+    by_id = align_records(records, questions)
+    enriched, scores, single = [], [], []
+    for q in questions:
+        record = by_id.get(q["id"], {"id": q["id"], "error": "missing_record"})
+        update = evaluate(q, record) if evaluate else {"score": score_record(q, record)}
+        enriched.append({**record, **update})
+        if q["section"] != "multiturn":
+            single.append(q)
+            scores.append(update["score"])
+    metrics = summarize_scores(scores, single)
     # 保留旧结果里的 store 口径（重算不重新查库）
     for key in ("store_count", "expected_chunk_count", "index_version"):
         if key in old_metrics:

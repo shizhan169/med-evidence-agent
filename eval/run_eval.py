@@ -35,6 +35,7 @@ from eval import scoring  # noqa: E402
 from eval.evidence_audit import evidence_summary, local_quote_hits, prompt_indices  # noqa: E402
 from eval.scoring import (  # noqa: E402
     LEGACY_SECONDARY_SOURCES,
+    align_records,
     is_refusal,
     load_questions,
     normalize_question,
@@ -176,7 +177,7 @@ def evaluate_result(q: dict, result: dict, route: dict = None,
     if score["citation_status"] != "none":
         cit_status = score["citation_status"]
     exp_route = expected_route(q)
-    actual_route = trace.get("route") or {}
+    actual_route = score["route"]
     completion, failed_subtasks = None, []
     if exp_route.get("requires_planning") or trace.get("subtasks"):
         completion, failed_subtasks = task_completion(
@@ -332,9 +333,10 @@ def section_summary(records: list) -> dict:
     answered_answerable = [r for r in answerable
                            if _record_status(r) in ("verified", "partial")]
     hits = [r for r in answered_answerable if r.get("citation_hit")]
-    correct_refusals = [r for r in should_refuse if _record_status(r) == "refused"]
-    fabrication = len([r for r in should_refuse
-                       if _record_status(r) in ("verified", "partial")])
+    correct_refusals = [r for r in should_refuse if (r.get("score") or {}).get(
+        "refusal_correct", _record_status(r) == "refused")]
+    fabrication = sum(1 for r in should_refuse if (r.get("score") or {}).get(
+        "fabrication", _record_status(r) in ("verified", "partial")))
     return {
         "total": total,
         "status_counts": {s: statuses.count(s) for s in scoring.STATUSES},
@@ -441,45 +443,20 @@ def _store_preflight(expected_chunk_count=None) -> dict:
     return get_store_status(expected_chunk_count)
 
 
-def align_records(rows, questions):
-    """按本轮主 ID 对齐，不借用历史别名填补缺失记录。"""
-    if not questions:
-        raise ValueError("重放逐题 JSONL 需要 --questions 指定完整题库")
-    bank = {q["id"]: q for q in questions}
-    if len(bank) != len(questions) or not all(bank):
-        raise ValueError("题库 ID 缺失或重复")
-    records = {}
-    for row in rows:
-        qid = str(row.get("id") or "")
-        if qid not in bank or qid in records:
-            raise ValueError(f"逐题记录 ID 未知或重复 {qid!r}")
-        if "question" in row and row["question"] != bank[qid]["question"]:
-            raise ValueError(f"题干不一致 {qid!r}")
-        result = dict(row.get("result", row) or {})
-        if row.get("error"):
-            result["error"] = row["error"]
-        records[qid] = result
-    return records
-
-
-def _replay_jsonl(text, questions):
-    records = align_records((json.loads(s) for s in text.splitlines() if s.strip()), questions)
-    replayed = [evaluate_result(q, records.get(q["id"], {"error": "missing_record"}))
-                for q in questions]
-    scores = [r["score"] for r in replayed]
-    return {"records": replayed, "scores": scores, "metrics": summarize_scores(scores, questions),
-            "evidence_summary": evidence_summary(replayed)}
-
-
 def recalculate_file(input_path, questions_file=None, output_path=None) -> dict:
     """离线重算旧 JSON 或逐行 {id, question, result}。仅在评分之后附加诊断。"""
     questions = load_questions(questions_file) if questions_file else None
     path = Path(input_path)
     text = path.read_text(encoding="utf-8-sig")
     if path.suffix.lower() == ".jsonl":
-        out = _replay_jsonl(text, questions)
+        if not questions:
+            raise ValueError("重放逐题 JSONL 需要 --questions 指定完整题库")
+        payload = [json.loads(s) for s in text.splitlines() if s.strip()]
     else:
-        out = recalculate_results(json.loads(text), questions)
+        payload = json.loads(text)
+    out = recalculate_results(payload, questions, evaluate=evaluate_result)
+    out["evidence_summary"] = evidence_summary(
+        [r for r in out["records"] if r["section"] != "multiturn"])
     if output_path:
         Path(output_path).write_text(
             json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -554,7 +531,7 @@ def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
 
     single_records = [r for r in records if r["section"] != "multiturn"]
     scores = [r["score"] for r in single_records]
-    metrics = summarize_scores(scores, questions)
+    metrics = summarize_scores(scores, [q for q in questions if q["section"] != "multiturn"])
     metrics.update({
         "store_count": store.get("store_count"),
         "expected_chunk_count": store.get("expected_chunk_count"),
@@ -564,7 +541,7 @@ def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
         "allow_vlm": allow_vlm,
         "elapsed_seconds": round(elapsed, 1),
     })
-    summary = section_summary(records)
+    summary = section_summary(single_records)
     summary["elapsed_seconds"] = round(elapsed, 1)
     summary["original"] = section_summary(
         [r for r in records if r["section"] == "original"])
@@ -585,7 +562,7 @@ def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
 
     counts = metrics["status_counts"]
     lines = [
-        "# 评测结果（S1 基线口径）",
+        f"# 评测结果（{metrics['scorer_version']}）",
         "",
         f"题数：{metrics['total']}（单轮）+ 多轮 {summary['multiturn']['total_turns']} 轮；"
         f"用时 {elapsed:.1f} 秒",
@@ -593,13 +570,15 @@ def main(frozen: bool = False, questions_file=None, allow_network: bool = False,
         f"{metrics['expected_chunk_count']}；index_version：{metrics['index_version']}",
         f"离线：offline={offline}，allow_pubmed={allow_pubmed}，allow_vlm={allow_vlm}",
         "",
-        "## 新指标（error 占总分母）",
+        f"## 统一评分 {metrics['scorer_version']}（含错误和待核项）",
         "",
         f"- 状态：verified {counts['verified']} / partial {counts['partial']} / "
         f"refused {counts['refused']} / error {counts['error']}（总 {metrics['total']}）",
         f"- 正文实际引用配对召回：{metrics['citation_pair_recall']}",
-        f"- 必答事实覆盖（可判定部分）：{metrics['fact_coverage']}；"
-        f"needs_review {metrics['needs_review_count']} 题",
+        f"- 必答事实通过 {metrics['facts_pass']}/{metrics['facts_total']}，"
+        f"失败 {metrics['facts_fail']}，待核 {metrics['facts_needs_review']}",
+        f"- 可答整题通过 {metrics['answerable_fully_correct']}/{metrics['answerable_total']}，"
+        f"全部题目中待核 {metrics['needs_review_count']}，状态冲突 {metrics['status_conflicts']}",
         f"- 拒答正确：{metrics['should_refuse_correct']}/{metrics['should_refuse_total']}；"
         f"编造 {metrics['fabrication_count']} 次",
         f"- 路由正确：{metrics['route_correct']}/{metrics['route_total']}",

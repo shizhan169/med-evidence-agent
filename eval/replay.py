@@ -249,10 +249,15 @@ def main(argv=None):
     if stage in ("context", "retrieve"):
         summary["original_evidence"] = evidence_summary(original)
         summary["evidence"] = evidence_summary([r for r in rows if "local_quote_hits" in r])
-    elif not args.records:
-        summary["smoke_passed"] = len(rows) - len(failed)
     else:
-        summary["fully_correct"] = sum(r.get("score", {}).get("fully_correct") is True for r in rows)
+        # 未决草稿、缺记录无可评分终态，计入分母，明细仍保留 retry / unavailable。
+        scores = [r.get("score") or scoring.score_record(q, {"error": r["status"]})
+                  for q, r in zip(questions, rows)]
+        summary["metrics"] = scoring.summarize_scores(scores, questions)
+        if args.records:
+            summary["fully_correct"] = summary["metrics"]["fully_correct_count"]
+        else:
+            summary["smoke_passed"] = len(rows) - len(failed)
     print(json.dumps(summary, ensure_ascii=False))
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
