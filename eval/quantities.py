@@ -12,7 +12,7 @@ ALIASES = {
 _NUM = re.compile(r"[-+]?(?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?")
 _DIGITS = "零一二三四五六七八九"
 _GROUP = re.compile(r"(?<![a-z\d])([a-z][a-z\d_-]*|[甲乙丙丁])\s*组(?:别)?[^\d。，,；：:]{0,10}$")
-_LABEL = re.compile(r"(?<![a-z\d])([a-z][a-z\d_-]*|[甲乙丙丁])\s*(?:为|有|共|[:=])?\s*$")
+_LABEL = re.compile(r"(?<![a-z\d])([a-z][a-z\d_-]*|[甲乙丙丁])\s*(?:为|有|共|使用|用了|纳入|[:=])?\s*$")
 _BOUNDS = {
     ">": ("超过", "多于", "大于", "高于", ">"), "<": ("不到", "小于", "低于", "少于", "<"),
     ">=": ("至少", "不低于", "不少于", "≥", ">="), "<=": ("至多", "不超过", "不高于", "≤", "<="),
@@ -54,6 +54,8 @@ def _amounts(text, pattern):
     values = []
     for m in _NUM.finditer(s):
         prefix, tail = s[:m.start()].rstrip(), s[m.end():].lstrip()
+        if re.search(r"(?:不是|并非|而非|不等于|≠|不为)$", prefix):
+            continue  # 不能用被否定的数值补齐目标
         if m.start() and re.match(r"[a-z_]", s[m.start()-1]):
             continue  # 字母数字标识符
         value = float(m[0].replace(",", "").replace(" ", ""))
@@ -72,6 +74,8 @@ def _amounts(text, pattern):
 
 def match(text, answer, units, tolerance):
     """无数值返回 None。明确错误与缺少局部单位等未决情况分开返回。"""
+    if units == "qualitative" and not re.search(r"\d", text):
+        return None  # “一个符号代表一次操作”应判断含义，不能仅匹配量词
     declared = [u.strip().lower() for u in units.split("/") if u.strip() and u != "qualitative"]
     aliases = {a: k for k, group in ALIASES.items() for a in group}
     pattern = "|".join(map(re.escape, sorted(set(aliases) | set(declared), key=lambda u: (-len(u), u))))

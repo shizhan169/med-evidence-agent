@@ -39,6 +39,10 @@ A, B = "[来源：red.pdf p.7]", "[来源：blue.pdf p.8]"
     ("合格率超过63%", "%", "合格率不到63%", "fail"),
     ("噪声不超过17%", "%", "噪声至多17%", "pass"),
     ("噪声不超过17%", "%", "噪声为17%", "needs_review"),
+    ("一个桶表示一次试验", "qualitative", "一个灯亮表示一次故障", "needs_review"),
+    ("站点A 41台，站点B 67台", "台", "站点A用了67台，站点B用了41台", "fail"),
+    ("工作时长 63 天", "天", "时长并非63天，而是32天", "fail"),
+    ("工作时长 32 天", "天", "时长并非63天，而是32天", "pass"),
 ])
 def test_local_quantities(target, unit, answer, expected):
     row = score([fact(target, unit)], answer + A)
@@ -104,3 +108,11 @@ def test_conflicting_terminal_is_separate_from_refusal_and_fabrication():
                                   {"answer_status": "verified", "answer": "无法回答这个问题。"})
     assert result["status"] == "verified" and result["status_conflict"]
     assert result["fully_correct"] is result["fabrication"] is result["refusal_correct"] is None
+
+
+def test_partial_refusal_order_does_not_erase_the_supported_fact():
+    valid, refused = f"使用了41台仪器{A}", f"无法回答是否有17个零件{B}"
+    for text in (valid + "。" + refused, refused + "。" + valid):
+        result = score([fact("41台", "台"), fact("17个", "个", "blue.pdf", 8)], text)
+        assert result["status_conflict"] and result["fully_correct"] is None
+        assert [f["verdict"] for f in result["required_facts"]] == ["pass", "fail"]

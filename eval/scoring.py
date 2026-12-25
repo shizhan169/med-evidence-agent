@@ -26,7 +26,7 @@ from pathlib import Path
 
 from eval import quantities
 
-SCORER_VERSION = "unified/1.0"
+SCORER_VERSION = "unified/1.0.1"
 STATUSES = ("verified", "partial", "refused", "error")
 
 # ---- 旧题兼容迁移（显式标注，非主逻辑） ----
@@ -390,7 +390,7 @@ def _windows(claims, groups):
             for start, used in active:
                 end = start + width
                 text, cited, pos = claims[end]
-                if not all(any(_key_matches(c, k) for k in keys) for c in cited):
+                if is_refusal(text) or not all(any(_key_matches(c, k) for k in keys) for c in cited):
                     continue
                 used.update(cited)
                 if all(any(_key_matches(c, k) for c in used) for k in keys):
@@ -505,8 +505,9 @@ def score_record(question: dict, result: dict = None) -> dict:
     actual_keys = [_citation_key(c) for c in actual]
 
     # 终态原样计数。正文与 verified 矛盾时不能仅靠状态断言编造或拒答成功。
-    conflict = status == "verified" and (not answer.strip() or is_refusal(answer))
-    answered = status in ("verified", "partial") and not conflict
+    conflict = status == "verified" and (not answer.strip() or "无法回答" in answer)
+    # 逐项拒答只影响所在断言。保留其位置作为分隔，不跨过它合并证据。
+    answered = status in ("verified", "partial") and bool(answer.strip())
     claims = _claims(answer) if answered else []
     fact_scores = [_judge_fact(f, claims, actual_keys, answered) for f in q["required_facts"]]
     evidence_judged = [f for f in fact_scores if f["evidence_covered"] is not None]
